@@ -5,7 +5,7 @@ proposal approvals **clear-signable on offline / air-gapped signing devices**: t
 exactly what a proposal will do, and the chain rejects the vote if what they saw isn't what the
 proposal actually does.
 
-Program ID: `5Y9SAnHC4Ha5arNeDco7Fqg971fj9m3eX73E32aj8qN7` (devnet)
+Program ID: `7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu` (devnet)
 
 ![Signing maturity ladder](docs/img/signing-ladder.svg)
 
@@ -587,7 +587,7 @@ signer, executor and nonce programs):
 ```bash
 surfpool start --network devnet --no-tui --no-deploy --no-studio -y    # terminal 1
 solana airdrop 100 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program extend 5Y9SAnHC4Ha5arNeDco7Fqg971fj9m3eX73E32aj8qN7 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
+solana program extend 7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 solana program deploy target/deploy/squads_clear_signing.so \
   --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 node scripts/e2e-eps.cjs

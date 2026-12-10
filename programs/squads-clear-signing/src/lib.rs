@@ -53,7 +53,7 @@ pub mod validation;
 use errors::ClearSigningError;
 use validation::{AccountKeys, VoteExpectation};
 
-declare_id!("5Y9SAnHC4Ha5arNeDco7Fqg971fj9m3eX73E32aj8qN7");
+declare_id!("7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu");
 
 #[program]
 pub mod squads_clear_signing {
