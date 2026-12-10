@@ -512,7 +512,7 @@ pub const MESSAGE_EXECUTOR_PROGRAM_ID: Pubkey =
     pubkey!("ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR");
 
 /// The Vector program: one program for every signature scheme.
-pub const VECTOR_PROGRAM_ID: Pubkey = pubkey!("74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv");
+pub const VECTOR_PROGRAM_ID: Pubkey = pubkey!("5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ");
 
 /// ed25519 signer `Submit` / message executor `Execute` discriminators.
 const SUBMIT_DISCRIMINATOR: u8 = 0;

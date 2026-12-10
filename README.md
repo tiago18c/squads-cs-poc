@@ -5,7 +5,7 @@ proposal approvals **clear-signable on offline / air-gapped signing devices**: t
 exactly what a proposal will do, and the chain rejects the vote if what they saw isn't what the
 proposal actually does.
 
-Program ID: `7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu` *(placeholder — regenerate before any real deployment)*
+Program ID: `5Y9SAnHC4Ha5arNeDco7Fqg971fj9m3eX73E32aj8qN7` (devnet)
 
 ![Signing maturity ladder](docs/img/signing-ladder.svg)
 
@@ -304,8 +304,8 @@ is below `num_required_signatures`, so the member PDA must be in the message's s
 The rest of the transaction is not restricted in this mode: the member PDA signs only inside a
 `Submit`'s execution, and every `Submit` needs its own signed authorization message.
 
-**[Vector](https://github.com/tiago18c/vector)** (`74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv`,
-one program for every signature scheme; branch `feat/single-program`, deployed on devnet). The
+**[Vector](https://github.com/tiago18c/vector)** (`5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ`,
+one program for every signature scheme; branch `airlock/v2-redeploy`, deployed on devnet). The
 transaction is `[Advance, Passthrough]`, both top-level. The off-chain key signs a digest of the
 whole transaction, which `Advance` verifies. `Passthrough` then invokes each sub-instruction,
 signing as one or more vector accounts: each either as itself, PDA
@@ -313,7 +313,7 @@ signing as one or more vector accounts: each either as itself, PDA
 the System program. The multisig member can be either address.
 
 ```
-tx = [ Vector :: Advance(signatures),                                ← top level
+tx = [ Vector :: Advance(valid_until, signatures),                   ← top level
        Vector :: Passthrough(signers, { num_accounts, data_len, data }*) ]   ← top level
          ├─ squads_clear_signing::verify_proposal_cpi(content)
          └─ squads_multisig_program::proposal_approve(member = PDA)  ← CPIs, PDA signs
@@ -479,8 +479,9 @@ the chain (tx aborts) or show the truth (signer catches it).
 
 ## Requirements
 
-- Rust + `cargo-build-sbf` from Agave 3.x or newer (platform-tools ≥ v1.52; the 2.1 toolchain's
-  Rust 1.79 can't build the dependency tree). The Anchor CLI is **not** required.
+- Rust + `cargo-build-sbf` 4.4 or newer (platform-tools ≥ v1.57). It builds SBPF v3 by default,
+  the only version a cluster with SIMD-0500 (devnet today) deploys; older toolchains build v0,
+  which such a cluster refuses. The Anchor CLI is **not** required.
 - Node.js + `npm`
 - [`surfpool`](https://github.com/txtx/surfpool) for local runs (forks mainnet just-in-time, so the real Squads v4 program is available)
 - `jq` (bundle e2e only)
@@ -500,7 +501,7 @@ API-compatible with the old package for this project's usage (`Program`, `Anchor
 
 ```bash
 cargo test            # unit tests (host) + mainnet VaultTransaction fixture
-cargo build-sbf       # deployable .so
+cargo build-sbf       # deployable .so (SBPF v3)
 npm install           # client dependencies for scripts/
 ```
 
@@ -586,7 +587,7 @@ signer, executor and nonce programs):
 ```bash
 surfpool start --network devnet --no-tui --no-deploy --no-studio -y    # terminal 1
 solana airdrop 100 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program extend 7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
+solana program extend 5Y9SAnHC4Ha5arNeDco7Fqg971fj9m3eX73E32aj8qN7 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 solana program deploy target/deploy/squads_clear_signing.so \
   --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 node scripts/e2e-eps.cjs
@@ -619,10 +620,10 @@ RPC_URL=http://127.0.0.1:8899 node scripts/e2e-vector.cjs
 | Extra System transfer sub-instruction | `ForbiddenInstruction` (6022) |
 | `verify_proposal_cpi` as a top-level instruction | `NotInvokedViaCpi` (6048) |
 | A second `Passthrough` voting on proposal #2, after or before the verified one | `ForbiddenDriverInstruction` (6055) |
-| `[Advance, Passthrough{assert_account_hash, assert_program_deploy_slot(Vector), verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 57k CU, 933 bytes (legacy transaction) |
+| `[Advance, Passthrough{assert_account_hash, assert_program_deploy_slot(Vector), verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 80k CU, 941 bytes (legacy transaction) |
 | The same with Compute Budget instructions at top level | vote lands |
 | Member = a vector account's system PDA: vote on the wrong proposal, then the honest vote | `VoteProposalMismatch` (6026), then the vote lands |
-| Two signers in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 71k CU |
+| Two signers in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 84k CU |
 
 Not covered by either script: malformed driver framing, a member that signs the transaction, and
 votes other than approve. The parsers' framing rules are unit-tested with hand-built fixtures.

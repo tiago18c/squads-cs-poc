@@ -7,18 +7,21 @@
  *
  * A Vector account is a PDA `["vector", [scheme], sha256(key)]` of the Vector
  * program, controlled by an off-chain key that never signs a Solana
- * transaction. Its data is `nonce[32] seed[32] scheme bump system_bump pad`
- * followed by the scheme's identity (the 32-byte public key for Ed25519).
- * Each account also has a "system PDA" `[vector address]` of the Vector
- * program, which is owned by the System program. Every transaction is
- * `[Advance, Passthrough]`, both top-level:
- *   - Advance      data `[0x00]{next_key, signature}*` (Ed25519: no next key,
- *                  64-byte signature), accounts `[vector (w).., instructions
- *                  sysvar]`. The message is SHA256 of the instructions sysvar
- *                  with this Advance's data after the discriminator cut out;
- *                  each listed account signs SHA256(message || nonce ||
- *                  vector address || next_key), which becomes its next nonce.
- *                  So one signature covers the whole transaction.
+ * transaction. Its data is the 76-byte header `nonce[32] seed[32] created u64
+ * scheme bump system_bump pad` followed by the scheme's identity (the 32-byte
+ * public key for Ed25519). Each account also has a "system PDA" `[vector
+ * address]` of the Vector program, which is owned by the System program.
+ * Every transaction is `[Advance, Passthrough]`, both top-level:
+ *   - Advance      data `[0x00][valid_until u64 LE]{next_key, signature}*`
+ *                  (Ed25519: no next key, 64-byte signature; valid_until is
+ *                  the last slot the transaction may land in, u64::MAX for
+ *                  none), accounts `[vector (w).., instructions sysvar]`. The
+ *                  message is SHA256 of the instructions sysvar with this
+ *                  Advance's next keys and signatures cut out (valid_until
+ *                  stays in); each listed account's digest is SHA256(message
+ *                  || nonce || vector address || next_key), which becomes its
+ *                  next nonce, and its key signs `"vector:" || digest`. So
+ *                  one signature covers the whole transaction.
  *   - Passthrough  data `[0x01][num_signers][signs-as per signer: 0 = the
  *                  vector account, 1 = its system PDA][count]{num_accounts u8,
  *                  data_len u16, data}*`, accounts `[instructions sysvar,
@@ -91,7 +94,7 @@
  * Advances would each have to sign the other's signature.
  *
  * Requirements: a LOCAL fork of DEVNET (surfpool `--network devnet`), where
- * both Squads v4 and Vector (74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv) are
+ * both Squads v4 and Vector (5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ) are
  * deployed, with the clear-signing program deployed on the fork. This script
  * refuses to run against a non-local RPC.
  *
@@ -118,7 +121,7 @@ const WALLET_PATH = process.env.WALLET || path.join(ROOT, "keys", "e2e-wallet.js
 const IDL = JSON.parse(fs.readFileSync(path.join(ROOT, "idl", "squads_clear_signing.json")));
 const IS_LOCAL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(RPC_URL);
 
-const VECTOR_PROGRAM_ID = new PublicKey("74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv");
+const VECTOR_PROGRAM_ID = new PublicKey("5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ");
 const LOADER_V3 = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const VECTOR_ADVANCE = 0;
 const VECTOR_PASSTHROUGH = 1;
@@ -126,7 +129,10 @@ const VECTOR_INITIALIZE = 2;
 const SCHEME_ED25519 = 1;
 const SIGNS_AS_VECTOR = 0;
 const SIGNS_AS_SYSTEM = 1;
-const VECTOR_HEADER_LEN = 68; // nonce[32] seed[32] scheme bump system_bump pad
+const VECTOR_HEADER_LEN = 76; // nonce[32] seed[32] created u64 scheme bump system_bump pad
+const VALID_UNTIL_LEN = 8;
+const NEVER_EXPIRES = Buffer.alloc(VALID_UNTIL_LEN, 0xff); // valid_until = u64::MAX
+const SIGNED_PREFIX = Buffer.from("vector:");
 const SIG_LEN = 64;
 const MAX_TX_SIZE = 1232;
 
@@ -150,7 +156,9 @@ function generateIdentity() {
   const [pda, bump] = PublicKey.findProgramAddressSync(
     [Buffer.from("vector"), Buffer.from([SCHEME_ED25519]), seed], VECTOR_PROGRAM_ID);
   const [systemPda, systemBump] = PublicKey.findProgramAddressSync([pda.toBuffer()], VECTOR_PROGRAM_ID);
-  return { identity, seed, pda, bump, systemPda, systemBump, sign: (digest) => crypto.sign(null, digest, privateKey) };
+  // The key signs `"vector:" || digest`, never the digest alone.
+  const sign = (digest) => crypto.sign(null, Buffer.concat([SIGNED_PREFIX, digest]), privateKey);
+  return { identity, seed, pda, bump, systemPda, systemBump, sign };
 }
 
 function vectorInitializeIx(payer, id) {
@@ -165,8 +173,9 @@ function vectorInitializeIx(payer, id) {
   });
 }
 
-/** One Advance for every identity in `ids`; Ed25519 has no next key, so the
- *  data is the discriminator and one signature per account, in order. */
+/** One Advance for every identity in `ids`, with no expiry; Ed25519 has no
+ *  next key, so the data is the discriminator, valid_until and one signature
+ *  per account, in order. */
 function vectorAdvanceIx(ids, signatures) {
   return new TransactionInstruction({
     programId: VECTOR_PROGRAM_ID,
@@ -174,7 +183,7 @@ function vectorAdvanceIx(ids, signatures) {
       ...ids.map((id) => ({ pubkey: id.pda, isSigner: false, isWritable: true })),
       { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
     ],
-    data: Buffer.concat([Buffer.from([VECTOR_ADVANCE]), ...signatures]),
+    data: Buffer.concat([Buffer.from([VECTOR_ADVANCE]), NEVER_EXPIRES, ...signatures]),
   });
 }
 
@@ -263,9 +272,9 @@ async function fetchNonce(connection, id) {
  *  ...after]` as a legacy transaction. `signers` is the Passthrough's signer
  *  list `[{id, system}]`; the Advance lists each of their vector accounts
  *  once, in that order. Compile once with placeholder signatures to learn the
- *  exact sysvar bytes, hash them without the Advance's data into the message,
- *  have each identity sign SHA256(message || its nonce || its address), then
- *  patch the signatures in. Returns the digests (the accounts' next nonces)
+ *  exact sysvar bytes, hash them without the Advance's signatures into the
+ *  message, have each identity sign "vector:" || SHA256(message || its nonce
+ *  || its address), then patch the signatures in. Returns the digests (the accounts' next nonces)
  *  aligned with `ids`. */
 async function buildVectorTx(connection, wallet, signers, subInstructions, opts = {}) {
   const { before = [], between = [], after = [] } = opts;
@@ -285,8 +294,9 @@ async function buildVectorTx(connection, wallet, signers, subInstructions, opts 
   const { data, offsets } = instructionsSysvar(
     compile(ids.map(() => Buffer.alloc(SIG_LEN))).compileMessage(), advanceIndex);
   const numAccounts = data.readUInt16LE(offsets[advanceIndex]);
-  // Everything after the Advance's discriminator is cut out of the message.
-  const cutStart = offsets[advanceIndex] + 2 + 33 * numAccounts + 32 + 2 + 1;
+  // The signatures, which end the Advance's data, are cut out of the message;
+  // its discriminator and valid_until stay in.
+  const cutStart = offsets[advanceIndex] + 2 + 33 * numAccounts + 32 + 2 + 1 + VALID_UNTIL_LEN;
   const message = sha256(data.subarray(0, cutStart), data.subarray(cutStart + SIG_LEN * ids.length));
   const digests = ids.map((id, i) => sha256(message, nonces[i], id.pda.toBuffer()));
   const tx = compile(ids.map((id, i) => id.sign(digests[i])));
@@ -399,9 +409,9 @@ async function main() {
     const info = await connection.getAccountInfo(id.pda);
     const d = Buffer.from(info.data);
     if (!info.owner.equals(VECTOR_PROGRAM_ID) || d.length !== VECTOR_HEADER_LEN + 32 ||
-        !d.subarray(32, 64).equals(id.seed) || d[64] !== SCHEME_ED25519 || d[65] !== id.bump ||
-        d[66] !== id.systemBump || !d.subarray(VECTOR_HEADER_LEN).equals(id.identity)) {
-      throw new Error("vector account does not have the expected layout nonce[32] seed[32] scheme bump system_bump pad || identity[32]");
+        !d.subarray(32, 64).equals(id.seed) || d[72] !== SCHEME_ED25519 || d[73] !== id.bump ||
+        d[74] !== id.systemBump || !d.subarray(VECTOR_HEADER_LEN).equals(id.identity)) {
+      throw new Error("vector account does not have the expected layout nonce[32] seed[32] created u64 scheme bump system_bump pad || identity[32]");
     }
     ok(`${role}: identity ${bs58.encode(id.identity)} -> vector account ${id.pda.toBase58()}, system PDA ${id.systemPda.toBase58()}`);
     return id;
