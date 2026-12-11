@@ -511,8 +511,10 @@ pub const ED25519_SIGNER_PROGRAM_ID: Pubkey =
 pub const MESSAGE_EXECUTOR_PROGRAM_ID: Pubkey =
     pubkey!("ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR");
 
-/// The Vector program: one program for every signature scheme.
-pub const VECTOR_PROGRAM_ID: Pubkey = pubkey!("5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ");
+/// The Vector program: one program for every signature scheme. It checks no
+/// signature itself: each vector account names a verifier program, whose
+/// top-level `Verify` instructions sit right before the `Advance`.
+pub const VECTOR_PROGRAM_ID: Pubkey = pubkey!("DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib");
 
 /// ed25519 signer `Submit` / message executor `Execute` discriminators.
 const SUBMIT_DISCRIMINATOR: u8 = 0;
@@ -794,6 +796,10 @@ pub fn validate_vector_passthrough(
 /// instructions of the Vector program must all be `Advance`s: a second
 /// `Passthrough` could use the member's signature outside the list checked
 /// above.
+///
+/// The verifiers' `Verify` instructions, which carry the signatures, belong
+/// to other programs and are not restricted: they sign nothing, and only the
+/// `Advance` after them gives them meaning.
 pub fn check_vector_sibling(program_id: &Pubkey, data: &[u8], vector_program: &Pubkey) -> Result<()> {
     if program_id == vector_program && data.first() != Some(&VECTOR_ADVANCE_DISCRIMINATOR) {
         return err!(ClearSigningError::ForbiddenDriverInstruction);
@@ -1775,8 +1781,9 @@ mod tests {
         check_vector_sibling(&vector, &[0, 0xAA], &vector).unwrap();
         // Other programs are not the member's signer: unrestricted.
         check_vector_sibling(&pk(200), &[1], &vector).unwrap();
-        // Passthrough, Initialize, Withdraw, Close, empty.
-        for data in [&[1u8, 1][..], &[2], &[3], &[4], &[]] {
+        // Passthrough, Initialize, Withdraw, Close, InitializeNonce,
+        // CloseNonce, empty.
+        for data in [&[1u8, 1][..], &[2], &[3], &[4], &[5], &[6], &[]] {
             assert_eq!(
                 code(check_vector_sibling(&vector, data, &vector)),
                 err_code(ClearSigningError::ForbiddenDriverInstruction)

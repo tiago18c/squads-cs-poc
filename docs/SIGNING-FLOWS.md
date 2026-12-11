@@ -125,8 +125,8 @@ the driver never executes.
 
 | | ed25519 programmatic signer | Vector |
 |---|---|---|
-| Offline key signs | an authorization message (a v1 message whose one instruction carries the execution message) | a digest of the transaction's instruction list |
-| On-chain | top-level `Submit` verifies the signature and CPIs the executor, which CPIs each inner instruction; a relayer pays and submits | top-level `[Advance, Passthrough]`; `Passthrough` CPIs each sub-instruction |
+| Offline key signs | an authorization message (a v1 message whose one instruction carries the execution message) | a message that hashes the transaction's instruction list and the account's nonce |
+| On-chain | top-level `Submit` verifies the signature and CPIs the executor, which CPIs each inner instruction; a relayer pays and submits | top-level `[Verify, Advance, Passthrough]`: the account's verifier program checks the signature in `Verify`, `Advance` checks it was over this transaction, `Passthrough` CPIs each sub-instruction |
 | Recognised by | the signer's program id; `Submit` must walk exactly to an `Execute` of the message executor | Vector's program id; a `Passthrough` whose signers include the member |
 | Embedded list | the execution message | `Passthrough`'s data and accounts |
 | Member | PDA `["programmatic-signer", authority]` | a vector account, or its system PDA |
@@ -138,15 +138,18 @@ the driver never executes.
   exactly, contains this exact `verify_proposal_cpi` invocation, and otherwise holds only this
   program's instructions and the expected vote (no Compute Budget). With Vector, every other
   top-level instruction of the Vector program must be an `Advance`, because one `Advance`
-  authorizes every later `Passthrough` in the transaction.
+  authorizes every later `Passthrough` in the transaction. The `Verify`s belong to the verifier
+  programs and are not restricted.
 - **Not restricted:** other top-level instructions that are not the Vector program's. They run
   without the member's signature, which exists only inside the driver's CPI.
-- **The driver's concern:** replay protection (a nonce in both drivers) and expiry (neither has
-  one). The checks hold at vote time only.
+- **The driver's concern:** replay protection (a nonce in both drivers) and expiry (the ed25519
+  signer has none; Vector's `Advance` takes an optional last slot). The checks hold at vote time
+  only.
 - **Compiled in:** the program ids of the ed25519 signer, the message executor and Vector, and
   both wire layouts. A change to any of them needs an upgrade of this program, and
-  an upgrade of a driver that changes its behaviour would invalidate the checks. No other driver
-  is accepted, and a program that wraps a driver is rejected.
+  an upgrade of a driver that changes its behaviour would invalidate the checks. With Vector that
+  includes the verifier program the member's account names. No other driver is accepted, and a
+  program that wraps a driver is rejected.
 
 Given the drivers' maturity this is not production guidance. Details and error codes are in the
 [README](../README.md#programmatic-signers-verify_proposal_cpi), the end-to-end tests

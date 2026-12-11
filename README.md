@@ -304,17 +304,29 @@ is below `num_required_signatures`, so the member PDA must be in the message's s
 The rest of the transaction is not restricted in this mode: the member PDA signs only inside a
 `Submit`'s execution, and every `Submit` needs its own signed authorization message.
 
-**[Vector](https://github.com/tiago18c/vector)** (`5N1aR1s42HnbnafoTcXR5sFRFqYAzqyp6aTZj4FQERDZ`,
-one program for every signature scheme; branch `airlock/v2-redeploy`, deployed on devnet). The
-transaction is `[Advance, Passthrough]`, both top-level. The off-chain key signs a digest of the
-whole transaction, which `Advance` verifies. `Passthrough` then invokes each sub-instruction,
-signing as one or more vector accounts: each either as itself, PDA
-`["vector", [scheme], sha256(key)]`, or as its system PDA, `[vector address]`, which is owned by
-the System program. The multisig member can be either address.
+**[Vector](https://github.com/tiago18c/vector/tree/airlock/adapter)**
+(`DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib`, one program for every signature scheme; branch
+`airlock/adapter`, deployed on devnet). Vector checks no signature itself. A vector account names
+a **verifier** program, the one that checks its signing scheme (Ed25519:
+`HDNyTFV8Z7UKeyDiYbPGtcZu6GcpnXyhVvgDJ3tdvnEM`), and the transaction is
+`[Verify.., Advance, Passthrough]`, all top-level:
+
+- each signer's `Verify` is an instruction of its verifier. It holds the signature and names the
+  **message**, 32 bytes passed as an account address, and fails unless the account's key signed
+  `"vector:" || message`;
+- `Advance` recomputes the message from the instructions sysvar (every instruction but the
+  `Verify`s, then each signer's nonce) and requires the `Verify`s right before it to be of each
+  account's verifier, on that account and on that message. So one signature covers the whole
+  transaction. It can carry an expiry slot (`valid_until`);
+- `Passthrough` then invokes each sub-instruction, signing as one or more vector accounts: each
+  either as itself, PDA `["vector", sha256(verifier || key)]`, or as its system PDA,
+  `[vector address]`, which is owned by the System program. The multisig member can be either
+  address.
 
 ```
-tx = [ Vector :: Advance(valid_until, signatures),                   ← top level
-       Vector :: Passthrough(signers, { num_accounts, data_len, data }*) ]   ← top level
+tx = [ Verifier :: Verify(signature)  on (vector account, message),          ← top level
+       Vector   :: Advance(valid_until),                                     ← top level
+       Vector   :: Passthrough(signers, { num_accounts, data_len, data }*) ] ← top level
          ├─ squads_clear_signing::verify_proposal_cpi(content)
          └─ squads_multisig_program::proposal_approve(member = PDA)  ← CPIs, PDA signs
 ```
@@ -336,8 +348,10 @@ account flags, which describe the transaction and not the CPI, say otherwise.
 An `Advance` authorizes every later `Passthrough` in the transaction that names its accounts, so
 every other top-level instruction of the Vector program must be an `Advance` (discriminator
 `0x00`). A second `Passthrough` could use the member's signature outside the checked list. The
-rule is an allow-list, so it also rejects harmless ones, such as an `Initialize` in the same
-transaction.
+rule is an allow-list, so it also rejects harmless ones, such as an `Initialize` or an
+`InitializeNonce` in the same transaction. The `Verify`s are instructions of the verifier
+programs, not of Vector, so the rule does not touch them: on their own they sign nothing, and
+only the `Advance` after them gives them meaning.
 
 #### What the chain enforces
 
@@ -380,9 +394,12 @@ list next to `verify_proposal_cpi`.
 
 - **Other top-level instructions** that are not the Vector program's. They run without the
   member's signature, which exists only inside the driver's CPI.
-- **Replay and expiry.** These belong to the driver. Both drivers use a nonce and neither has a
-  built-in expiry, so a signed payload stays valid until its nonce is consumed. As everywhere in
-  this program, the checks hold at vote time only.
+- **Replay and expiry.** These belong to the driver. Both drivers use a nonce, and a signed
+  payload stays valid until its nonce is consumed. The ed25519 signer has no built-in expiry;
+  Vector's `Advance` takes an optional last slot (`valid_until`), which the signature covers.
+  As everywhere in this program, the checks hold at vote time only.
+- **Which verifier checks the member's signature.** A vector account's address commits to its
+  verifier program, so the member address fixes it, but this program does not look at it.
 - **Any other driver.** A member behind a different signer program cannot use this instruction.
 
 #### Compiled-in assumptions
@@ -395,7 +412,8 @@ list next to `verify_proposal_cpi`.
   `Passthrough` cannot be reached by CPI. An upgrade of a driver that changes this, or its layout,
   would silently invalidate the checks. To pin the driver's deployment as well, put an
   `assert_program_deploy_slot` (cheap) or `assert_program_revision` (hashes the build) for the
-  driver program in the same embedded list.
+  driver program in the same embedded list. With Vector the member's signature is checked by its
+  account's verifier, a separate upgradeable program, so pin that one too.
 
 ### The attack it stops
 
@@ -605,10 +623,15 @@ node scripts/e2e-eps.cjs
 The relayed transaction is 1,948 bytes, so it needs a v1 (4 KB) transaction: the authorization
 message repeats every account key inline, which a lookup table cannot shrink.
 
-**Vector** — `scripts/e2e-vector.cjs`, also on a fork of devnet, where Vector is deployed. It
-defaults to port 8999, so point it at the same fork:
+**Vector** — `scripts/e2e-vector.cjs`, also on a fork of devnet, where Vector and its Ed25519
+verifier are deployed. Both are SBPF v3 programs with static syscalls, so the fork needs those
+features on (`--features-all`), and this program has to be deployed with a 4.4+ `solana` CLI over
+RPC. The script defaults to port 8999, so point it at the same fork:
 
 ```bash
+surfpool start --network devnet --features-all --no-tui --no-deploy --no-studio -y   # terminal 1
+solana program deploy target/deploy/squads_clear_signing.so --use-rpc \
+  --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 RPC_URL=http://127.0.0.1:8899 node scripts/e2e-vector.cjs
 ```
 
@@ -620,10 +643,10 @@ RPC_URL=http://127.0.0.1:8899 node scripts/e2e-vector.cjs
 | Extra System transfer sub-instruction | `ForbiddenInstruction` (6022) |
 | `verify_proposal_cpi` as a top-level instruction | `NotInvokedViaCpi` (6048) |
 | A second `Passthrough` voting on proposal #2, after or before the verified one | `ForbiddenDriverInstruction` (6055) |
-| `[Advance, Passthrough{assert_account_hash, assert_program_deploy_slot(Vector), verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 80k CU, 941 bytes (legacy transaction) |
+| `[Verify, Advance, Passthrough{assert_account_hash, assert_program_deploy_slot(Vector), assert_program_deploy_slot(Ed25519 verifier), verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 89k CU, 1,097 bytes (legacy transaction) |
 | The same with Compute Budget instructions at top level | vote lands |
 | Member = a vector account's system PDA: vote on the wrong proposal, then the honest vote | `VoteProposalMismatch` (6026), then the vote lands |
-| Two signers in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 84k CU |
+| Two signers (two `Verify`s) in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 94k CU, 1,202 bytes (legacy transaction) |
 
 Not covered by either script: malformed driver framing, a member that signs the transaction, and
 votes other than approve. The parsers' framing rules are unit-tested with hand-built fixtures.
