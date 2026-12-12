@@ -71,7 +71,7 @@ The coordinator **prepends** instructions from the companion program to the same
 
 ```
 tx = [ verify_buffer_hash(buffer, sha256-hex)     ← only for program upgrades
-       assert_account_hash / assert_program_revision ← optional: pin other state
+       assert_*                                   ← optional: pin other state
        verify_proposal(expected instructions)     ← full inner content, IDL-decodable
        proposal_approve(#42) ]                    ← the vote
 ```
@@ -109,7 +109,7 @@ flowchart LR
 ```
 
 - **Buffer hash** (upgrade proposals): the device displays a SHA-256 digest that is byte-identical to `solana-verify get-buffer-hash`, so the signer can compare the build being deployed against a reviewed or reproducible build.
-- **State pins** (optional): `assert_account_hash` pins any account's raw data (and optionally its owner); `assert_program_revision` pins a deployed program's build, following the program account to its ProgramData and matching `solana-verify get-program-hash`.
+- **State pins** (optional): `assert_account_hash` pins any account's raw data (and optionally its owner); `assert_program_revision` pins a deployed program's build, following the program account to its ProgramData and matching `solana-verify get-program-hash`. `assert_program_deploy_slot` does the same by the slot of the last deploy, which is cheaper but shows the signer no build hash.
 - **The companion program can only abort.** It holds no authority and isn't in the CPI path of the vote. The worst a bug can do is reject a valid vote. It can't forge one.
 
 ### Programmatic signers
@@ -125,10 +125,10 @@ the driver never executes.
 
 | | ed25519 programmatic signer | Vector |
 |---|---|---|
-| Offline key signs | an authorization message (a v1 message whose one instruction carries the execution message) | a digest of the transaction's instruction list |
-| On-chain | top-level `Submit` verifies the signature and CPIs the executor, which CPIs each inner instruction; a relayer pays and submits | top-level `[Advance, Passthrough]`; `Passthrough` CPIs each sub-instruction |
-| Recognised by | the signer's program id; `Submit` must walk exactly to an `Execute` of the message executor | Vector's program id; a `Passthrough` whose signers include the member |
-| Embedded list | the execution message | `Passthrough`'s data and accounts |
+| Offline key signs | an execution message (a v1 message: the program's `ConsumeNonce` marker, then the inner instructions) | a message that hashes the transaction's instruction list and the account's nonce |
+| On-chain | top-level `Execute` rebuilds the message from its data and accounts, verifies the signature, advances the nonce and CPIs each inner instruction; a relayer pays and submits | top-level `[Verify, Advance, Passthrough]`: the account's verifier program checks the signature in `Verify`, `Advance` checks it was over this transaction, `Passthrough` CPIs each sub-instruction |
+| Recognised by | the signer's program id; an `Execute` whose first instruction is the `ConsumeNonce` marker | Vector's program id; a `Passthrough` whose signers include the member |
+| Embedded list | `Execute`'s instructions after the marker, over its accounts | `Passthrough`'s data and accounts |
 | Member | PDA `["programmatic-signer", authority]` | a vector account, or its system PDA |
 | Maturity | devnet only, not fully audited | devnet only |
 
@@ -138,15 +138,18 @@ the driver never executes.
   exactly, contains this exact `verify_proposal_cpi` invocation, and otherwise holds only this
   program's instructions and the expected vote (no Compute Budget). With Vector, every other
   top-level instruction of the Vector program must be an `Advance`, because one `Advance`
-  authorizes every later `Passthrough` in the transaction.
+  authorizes every later `Passthrough` in the transaction. The `Verify`s belong to the verifier
+  programs and are not restricted.
 - **Not restricted:** other top-level instructions that are not the Vector program's. They run
   without the member's signature, which exists only inside the driver's CPI.
-- **The driver's concern:** replay protection (a nonce in both drivers) and expiry (neither has
-  one). The checks hold at vote time only.
-- **Compiled in:** the program ids of the ed25519 signer, the message executor and Vector, and
+- **The driver's concern:** replay protection (a nonce in both drivers) and expiry (the ed25519
+  signer has none; Vector's `Advance` takes an optional last slot). The checks hold at vote time
+  only.
+- **Compiled in:** the program ids of the ed25519 signer and Vector, and
   both wire layouts. A change to any of them needs an upgrade of this program, and
-  an upgrade of a driver that changes its behaviour would invalidate the checks. No other driver
-  is accepted, and a program that wraps a driver is rejected.
+  an upgrade of a driver that changes its behaviour would invalidate the checks. With Vector that
+  includes the verifier program the member's account names. No other driver is accepted, and a
+  program that wraps a driver is rejected.
 
 Given the drivers' maturity this is not production guidance. Details and error codes are in the
 [README](../README.md#programmatic-signers-verify_proposal_cpi), the end-to-end tests
@@ -171,4 +174,4 @@ A dishonest coordinator has two options. It can show data that doesn't match the
 - **Validated on devnet** against live Squads v4, otter-verify and program-metadata. This covers a bundled *upgrade + verify-build + IDL* proposal (both tamper cases abort; the honest approval executes).
 - **Size:** content is duplicated into the approval tx. Larger bundles use **v1 (4 KB) transactions** (about 1.8 KB for the 5-instruction bundle). A hash-commitment mode could lift the limit further.
 - **Scope:** only `VaultTransaction` proposals. `ConfigTransaction` (key/threshold changes) and `Batch` need a sibling `verify_config_proposal`.
-- **Device policy required:** sign only `[compute budget*, verify_buffer_hash?, (assert_account_hash | assert_program_revision)*, verify_proposal, proposal_approve]` using the known program ID. With a programmatic signer, the device signs the driver's payload and applies the same rule to the list it decodes from that payload: sign only if it is `[verify_buffer_hash?, (assert_account_hash | assert_program_revision)*, verify_proposal_cpi, proposal_approve]`. The program locates the list itself, so there is no location for the device to check.
+- **Device policy required:** sign only `[compute budget*, verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal, proposal_approve]` using the known program ID. With a programmatic signer, the device signs the driver's payload and applies the same rule to the list it decodes from that payload: sign only if it is `[verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal_cpi, proposal_approve]`. The program locates the list itself, so there is no location for the device to check.

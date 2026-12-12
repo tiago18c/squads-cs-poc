@@ -5,7 +5,7 @@ proposal approvals **clear-signable on offline / air-gapped signing devices**: t
 exactly what a proposal will do, and the chain rejects the vote if what they saw isn't what the
 proposal actually does.
 
-Program ID: `7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu` *(placeholder — regenerate before any real deployment)*
+Program ID: `7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu` (devnet)
 
 ![Signing maturity ladder](docs/img/signing-ladder.svg)
 
@@ -178,11 +178,12 @@ compute-unit limit on upgrade votes. Any mismatch aborts.
 so the clear-signing instructions sit in the same transaction as the vote without tripping the
 "nothing but the vote" rule.
 
-### Pinning other state: `assert_account_hash` and `assert_program_revision`
+### Pinning other state: the `assert_*` instructions
 
 `verify_proposal` binds *what the proposal does*; some proposals are only safe given *what other
-accounts contain* at vote time. Two standalone assertions let the signer pin that state too. Both
-take a 64-char lowercase-hex SHA-256 (`InvalidHashFormat`, 6037, otherwise) and abort on mismatch.
+accounts contain* at vote time. Three standalone assertions let the signer pin that state too. Each
+aborts on mismatch. The two hash checks take a 64-char lowercase-hex SHA-256 (`InvalidHashFormat`,
+6037, otherwise).
 
 **`assert_account_hash({ account, owner: Option<Pubkey>, expected_hash })`** — any account
 (the multisig's own config, a mint, an oracle, a program's config PDA):
@@ -213,7 +214,25 @@ The ProgramData metadata (deploy slot, upgrade authority) is excluded, so the di
 the build, not the deployment. Typical uses: confirm the build a proposal will interact with, or
 the currently deployed build before approving its upgrade.
 
-> **Vote-time only.** Like every check in this program, both assertions hold in the vote
+**`assert_program_deploy_slot({ program, expected_slot })`** — a cheap way to say "this program
+has not changed since I looked". It checks the program and ProgramData accounts exactly as
+`assert_program_revision` does (same codes 6041–6046), then compares the slot the loader records
+in the ProgramData account (`Last Deployed In Slot` in `solana program show`) with
+`expected_slot` (`ProgramDeploySlotMismatch`, 6058). It reads eight bytes where the revision
+check hashes the whole program, so its cost does not grow with program size.
+
+- **What a match means.** The loader sets the slot on every deploy, upgrade and extend, and
+  refuses a second change to the same program in the same slot. A matching slot therefore means
+  the program bytes are the ones written in that slot.
+- **What it does not mean.** It says nothing about what that code is. The signer must take the
+  slot and the reviewed code from the same finalized snapshot of the ProgramData account. Where
+  the device should show the build itself, use `assert_program_revision`.
+- **It can be made to fail.** Extending a program is permissionless and moves the slot, so anyone
+  can invalidate a pending vote that carries this assertion, for the rent on the added bytes. The
+  code is unchanged in that case; rebuild the vote with the new slot, or use
+  `assert_program_revision`, which ignores the added zero padding.
+
+> **Vote-time only.** Like every check in this program, these assertions hold in the vote
 > transaction, not at `vault_transaction_execute`. An account can change, and a program with a live
 > upgrade authority can be upgraded, between the vote and execution. Pinning is durable only for
 > state that can't change afterwards (e.g. an immutable program, or one whose upgrade authority is
@@ -251,51 +270,71 @@ instruction must itself be top-level. Neither driver is production-ready: both a
 devnet only, and the first is described by its authors as not fully audited.
 
 **[ed25519 programmatic signer](https://github.com/solana-program/ed25519-programmatic-signer)**
-(`EdSigVfK1DkeMrjFNDMjwfQaJPhPTtX7jW8uPv3oKEgN`).
-The offline key ed25519-signs an *authorization message*: a Solana v1 message (SIMD-0385) with one
-instruction, the Message Executor's `Execute`, whose data carries an *execution message* (another
-v1 message) holding the inner instructions. `Submit` verifies the signature in-program and CPIs
-`Execute` with the PDA `["programmatic-signer", authority]` as signer; the executor advances a
-nonce and CPIs each inner instruction.
+(`Ed255nx6SsXdu34c2k3tJV8qcitpg2CHbW1bmPNLpsDm`, one program; it replaced the earlier signer,
+message executor and nonce programs).
+The offline key ed25519-signs an *execution message*: a Solana v1 message (SIMD-0385) whose
+lifetime is the current value of a nonce account, whose first instruction is the program's
+`ConsumeNonce` marker and whose other instructions are the inner instructions. The message itself
+is not sent. `Execute` carries its header, nonce and instructions, takes its account keys as the
+instruction's accounts, rebuilds the message and verifies the signature in-program. It then
+advances the nonce and CPIs each instruction after the marker, with the PDA
+`["programmatic-signer", authority]` as signer.
 
 ```
 relayed tx (fee payer: relayer)
-└─ Ed25519 Signer :: Submit(signatures, authorization message)       ← top level
-   └─ Message Executor :: Execute(execution message)                 ← CPI, PDA signs
-      ├─ squads_clear_signing::assert_*(...)*                        ← CPI, optional
-      ├─ squads_clear_signing::verify_proposal_cpi(content)
-      └─ squads_multisig_program::proposal_approve(member = PDA)
+└─ Ed25519 Programmatic Signer :: Execute(signatures, header, nonce, instructions)   ← top level
+   ├─ (ConsumeNonce)                                                 ← marker, not invoked
+   ├─ squads_clear_signing::assert_*(...)*                           ← CPI, optional
+   ├─ squads_clear_signing::verify_proposal_cpi(content)             ← CPI, PDA signs
+   └─ squads_multisig_program::proposal_approve(member = PDA)        ← CPI, PDA signs
 ```
 
-This driver is recognised by the top-level instruction's program id. The `Submit` data is walked
+This driver is recognised by the top-level instruction's program id. The `Execute` data is walked
 from byte 0 and must be consumed exactly:
 
-- the `Submit` discriminator (`0x00`), then the signature vector: a count, then per entry `0x00`
-  or `0x01` followed by a 64-byte signature;
-- the authorization message: a v1 message (`0x81` prefix, zero config mask) with exactly one
-  instruction, whose program is the Message Executor
-  (`ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR`) and whose data runs to the end of the `Submit`
-  data;
-- that instruction's data: the `Execute` discriminator (`0x00`), then the execution message.
+- the `Execute` discriminator (`0x03`), then the signatures: a count, then per entry an account
+  index and a 64-byte signature;
+- the relay signers: a count, then one account index each;
+- the message header (3 bytes) and the expected nonce (32 bytes);
+- the instructions: a count, then per instruction a program index, the account indexes and the
+  data, each of the last two behind a compact-u16 length in its shortest form.
 
-The execution message is the embedded list. It is a v1 message with a zero config mask. Program
-ids and accounts are indexes into its own address table, and an account is a signer iff its index
-is below `num_required_signatures`, so the member PDA must be in the message's signer region.
+The instructions after the first are the embedded list. The first must be the program's own
+`ConsumeNonce` (`MalformedDriverInstruction`, 6051): the program requires it there and does not
+invoke it. Program ids and accounts are indexes into the `Execute` instruction's accounts. An
+account counts as a signer iff its index is below `num_required_signatures`, so the member PDA
+must be in the message's signer region. The program itself signs a CPI only for a relay signer or
+for the PDA of an authority that signed the message; the member is such a PDA, since it signs
+this CPI without signing the transaction.
 
-The rest of the transaction is not restricted in this mode: the member PDA signs only inside a
-`Submit`'s execution, and every `Submit` needs its own signed authorization message.
+The rest of the transaction is not restricted in this mode: the member PDA signs only inside an
+`Execute`, and every `Execute` needs the authority's signature over its own message. The
+program's nonce instructions, which it lets an execution message invoke, are not allowed in the
+list (`ForbiddenInstruction`, 6022).
 
-**[Vector](https://github.com/tiago18c/vector)** (`74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv`,
-one program for every signature scheme; branch `feat/single-program`, deployed on devnet). The
-transaction is `[Advance, Passthrough]`, both top-level. The off-chain key signs a digest of the
-whole transaction, which `Advance` verifies. `Passthrough` then invokes each sub-instruction,
-signing as one or more vector accounts: each either as itself, PDA
-`["vector", [scheme], sha256(key)]`, or as its system PDA, `[vector address]`, which is owned by
-the System program. The multisig member can be either address.
+**[Vector](https://github.com/tiago18c/vector/tree/airlock/adapter)**
+(`DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib`, one program for every signature scheme; branch
+`airlock/adapter`, deployed on devnet). Vector checks no signature itself. A vector account names
+a **verifier** program, the one that checks its signing scheme (Ed25519:
+`HDNyTFV8Z7UKeyDiYbPGtcZu6GcpnXyhVvgDJ3tdvnEM`), and the transaction is
+`[Verify.., Advance, Passthrough]`, all top-level:
+
+- each signer's `Verify` is an instruction of its verifier. It holds the signature and names the
+  **message**, 32 bytes passed as an account address, and fails unless the account's key signed
+  `"vector:" || message`;
+- `Advance` recomputes the message from the instructions sysvar (every instruction but the
+  `Verify`s, then each signer's nonce) and requires the `Verify`s right before it to be of each
+  account's verifier, on that account and on that message. So one signature covers the whole
+  transaction. It can carry an expiry slot (`valid_until`);
+- `Passthrough` then invokes each sub-instruction, signing as one or more vector accounts: each
+  either as itself, PDA `["vector", sha256(verifier || key)]`, or as its system PDA,
+  `[vector address]`, which is owned by the System program. The multisig member can be either
+  address.
 
 ```
-tx = [ Vector :: Advance(signatures),                                ← top level
-       Vector :: Passthrough(signers, { num_accounts, data_len, data }*) ]   ← top level
+tx = [ Verifier :: Verify(signature)  on (vector account, message),          ← top level
+       Vector   :: Advance(valid_until),                                     ← top level
+       Vector   :: Passthrough(signers, { num_accounts, data_len, data }*) ] ← top level
          ├─ squads_clear_signing::verify_proposal_cpi(content)
          └─ squads_multisig_program::proposal_approve(member = PDA)  ← CPIs, PDA signs
 ```
@@ -317,8 +356,10 @@ account flags, which describe the transaction and not the CPI, say otherwise.
 An `Advance` authorizes every later `Passthrough` in the transaction that names its accounts, so
 every other top-level instruction of the Vector program must be an `Advance` (discriminator
 `0x00`). A second `Passthrough` could use the member's signature outside the checked list. The
-rule is an allow-list, so it also rejects harmless ones, such as an `Initialize` in the same
-transaction.
+rule is an allow-list, so it also rejects harmless ones, such as an `Initialize` or an
+`InitializeNonce` in the same transaction. The `Verify`s are instructions of the verifier
+programs, not of Vector, so the rule does not touch them: on their own they sign nothing, and
+only the `Advance` after them gives them meaning.
 
 #### What the chain enforces
 
@@ -332,14 +373,14 @@ transaction.
    instruction.
 5. **Driver** — the top-level instruction this CPI descends from belongs to the ed25519 signer
    program or to the Vector program (`UnsupportedSignerDriver`, 6050), and has that driver's
-   layout: a `Submit` that walks exactly to an `Execute` of the Message Executor, or a
+   layout: an `Execute` whose first instruction is the `ConsumeNonce` marker, or a
    `Passthrough` with a well-formed signer list (`MalformedDriverInstruction`, 6051).
 6. **Vector siblings** — in the Vector mode, every other top-level instruction of the same
    program is an `Advance` (`ForbiddenDriverInstruction`, 6055).
-7. **List framing** — the embedded list must parse: bounds, the `0x81` prefix, zero config mask,
+7. **List framing** — the embedded list must parse: bounds, lengths in their shortest form,
    resolvable account indexes (`MalformedEmbeddedInstructions`, 6052). It must end exactly: an
-   execution message at its last byte, a `Passthrough` list at the end of both the data and the
-   account list (`EmbeddedTrailingBytes`, 6053).
+   `Execute` list at the last byte of the data, a `Passthrough` list at the end of both the data
+   and the account list (`EmbeddedTrailingBytes`, 6053).
 8. **Contains this invocation** — one instruction in the list must target this program with data
    equal, byte for byte, to this invocation's discriminator and `args`
    (`EmbeddedSelfInstructionMissing`, 6054).
@@ -361,21 +402,26 @@ list next to `verify_proposal_cpi`.
 
 - **Other top-level instructions** that are not the Vector program's. They run without the
   member's signature, which exists only inside the driver's CPI.
-- **Replay and expiry.** These belong to the driver. Both drivers use a nonce and neither has a
-  built-in expiry, so a signed payload stays valid until its nonce is consumed. As everywhere in
-  this program, the checks hold at vote time only.
+- **Replay and expiry.** These belong to the driver. Both drivers use a nonce, and a signed
+  payload stays valid until its nonce is consumed. The ed25519 signer has no built-in expiry;
+  Vector's `Advance` takes an optional last slot (`valid_until`), which the signature covers.
+  As everywhere in this program, the checks hold at vote time only.
+- **Which verifier checks the member's signature.** A vector account's address commits to its
+  verifier program, so the member address fixes it, but this program does not look at it.
 - **Any other driver.** A member behind a different signer program cannot use this instruction.
 
 #### Compiled-in assumptions
 
-- The program ids of the ed25519 signer, the Message Executor and Vector, and the wire layouts of
-  both drivers, are compiled into this program. A change to any of them needs an upgrade of this
+- The program ids of the ed25519 signer and Vector, and the wire layouts of both drivers, are
+  compiled into this program. A change to any of them needs an upgrade of this
   program.
-- The checks rely on the deployed drivers behaving as their sources do today: `Submit` invokes
-  exactly one executor instruction, the executor runs exactly the execution message, and Vector's
+- The checks rely on the deployed drivers behaving as their sources do today: `Execute` invokes
+  exactly the instructions after the marker, signing only as described above, and Vector's
   `Passthrough` cannot be reached by CPI. An upgrade of a driver that changes this, or its layout,
-  would silently invalidate the checks. To pin the driver's build as well, put an
-  `assert_program_revision` for the driver program in the same embedded list.
+  would silently invalidate the checks. To pin the driver's deployment as well, put an
+  `assert_program_deploy_slot` (cheap) or `assert_program_revision` (hashes the build) for the
+  driver program in the same embedded list. With Vector the member's signature is checked by its
+  account's verifier, a separate upgradeable program, so pin that one too.
 
 ### The attack it stops
 
@@ -397,13 +443,13 @@ the chain (tx aborts) or show the truth (signer catches it).
   in the CPI path of the vote itself. A bug in it can cause false rejections, never a forged
   approval beyond what the signer already signed.
 - The offline device's policy must be: **only sign a transaction it can fully decode as
-  `[compute budget*, verify_buffer_hash?, (assert_account_hash | assert_program_revision)*, verify_proposal, proposal_approve]`** with this
+  `[compute budget*, verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal, proposal_approve]`** with this
   program's known program ID, and render the args to the user. Everything else is enforced on-chain.
 - With a [programmatic signer](#programmatic-signers-verify_proposal_cpi) the device signs the
-  driver's payload (the authorization message, or the transaction digest), not a transaction with
+  driver's payload (the execution message, or the transaction digest), not a transaction with
   a top-level vote. Its policy is the same, applied to the embedded list it decodes from what it
   signs: **sign only if that list is
-  `[verify_buffer_hash?, (assert_account_hash | assert_program_revision)*, verify_proposal_cpi, proposal_approve]`**
+  `[verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal_cpi, proposal_approve]`**
   with this program's known program ID. The program locates the list itself, so the device has no
   location to check. Replay protection and expiry are the driver's.
 - The sysvar only exposes *top-level* instructions, which is why the shape check forbids unknown
@@ -424,6 +470,7 @@ the chain (tx aborts) or show the truth (signer catches it).
 | Upgrade buffer SHA-256 (when `verify_buffer_hash` is present) | |
 | Raw account data SHA-256 + optional owner (when `assert_account_hash` is present) | |
 | Program → ProgramData link + build SHA-256 (when `assert_program_revision` is present) | |
+| Program → ProgramData link + last deploy slot (when `assert_program_deploy_slot` is present) | |
 | `verify_proposal_cpi`: called via CPI directly by the driver, member signs, equals `args.member` and is not a transaction signer | Other top-level instructions that are not the Vector program's (`verify_proposal_cpi` only) |
 | `verify_proposal_cpi`: driver identity (the ed25519 signer's or Vector's program id) and its framing down to the executed list | Replay protection and expiry of the signed payload (the driver's nonce) |
 | `verify_proposal_cpi`: embedded list ends exactly, contains this invocation, holds only this program's instructions + the exact vote | Any driver other than these two (rejected), and later upgrades of the driver programs themselves |
@@ -458,8 +505,9 @@ the chain (tx aborts) or show the truth (signer catches it).
 
 ## Requirements
 
-- Rust + `cargo-build-sbf` from Agave 3.x or newer (platform-tools ≥ v1.52; the 2.1 toolchain's
-  Rust 1.79 can't build the dependency tree). The Anchor CLI is **not** required.
+- Rust + `cargo-build-sbf` 4.4 or newer (platform-tools ≥ v1.57). It builds SBPF v3 by default,
+  the only version a cluster with SIMD-0500 (devnet today) deploys; older toolchains build v0,
+  which such a cluster refuses. The Anchor CLI is **not** required.
 - Node.js + `npm`
 - [`surfpool`](https://github.com/txtx/surfpool) for local runs (forks mainnet just-in-time, so the real Squads v4 program is available)
 - `jq` (bundle e2e only)
@@ -479,7 +527,7 @@ API-compatible with the old package for this project's usage (`Program`, `Anchor
 
 ```bash
 cargo test            # unit tests (host) + mainnet VaultTransaction fixture
-cargo build-sbf       # deployable .so
+cargo build-sbf       # deployable .so (SBPF v3)
 npm install           # client dependencies for scripts/
 ```
 
@@ -494,11 +542,11 @@ transaction (`TransactionIndexMismatch`) — and finally submits the **honest** 
 bundled with `assert_account_hash` on the multisig account and `assert_program_revision` on this
 program) and executes the vault transaction.
 
-`run-e2e.sh` then runs `scripts/e2e-assert.cjs`: one-instruction cases for `assert_account_hash` /
-`assert_program_revision`, each checked on-chain. They cover the honest paths, including Squads v4
+`run-e2e.sh` then runs `scripts/e2e-assert.cjs`: one-instruction cases for `assert_account_hash`,
+`assert_program_revision` and `assert_program_deploy_slot`, each checked on-chain. They cover the honest paths, including Squads v4
 (a large, zero-padded ProgramData), and every failure code except `NotAProgramData` (6046). That
 one is defence in depth: across transactions, a loader-owned account at a Program's stored address
-is always its ProgramData; it could only differ within a transaction that also closes the program. The failure cases are wrong owner, wrong or malformed hash, args/account mismatch,
+is always its ProgramData; it could only differ within a transaction that also closes the program. The failure cases are wrong owner, wrong or malformed hash, wrong deploy slot, args/account mismatch,
 ProgramData passed as the program, a non-loader account, another program's ProgramData, and a
 closed program (a throwaway deploy, so the wallet needs about 3 SOL, refunded on close). The two
 Squads cases run only where Squads v4 exists (surfpool, devnet, mainnet).
@@ -559,14 +607,14 @@ Both run against a local fork only (they refuse any non-local RPC), with the cle
 program deployed from `target/deploy/`. Each expected failure is checked on-chain by its error
 code and by the absence of a vote; the driver's nonce must be unchanged.
 
-**ed25519 programmatic signer** — `scripts/e2e-eps.cjs`, on a fork of devnet (which has the
-signer, executor and nonce programs):
+**ed25519 programmatic signer** — `scripts/e2e-eps.cjs`, on a fork of devnet, where the signer
+program is deployed. This program is an SBPF v3 build, so the fork needs those features on
+(`--features-all`), and the deploy a 4.4+ `solana` CLI over RPC:
 
 ```bash
-surfpool start --network devnet --no-tui --no-deploy --no-studio -y    # terminal 1
+surfpool start --network devnet --features-all --no-tui --no-deploy --no-studio -y   # terminal 1
 solana airdrop 100 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program extend 7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program deploy target/deploy/squads_clear_signing.so \
+solana program deploy target/deploy/squads_clear_signing.so --use-rpc \
   --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 node scripts/e2e-eps.cjs
 ```
@@ -578,15 +626,21 @@ node scripts/e2e-eps.cjs
 | Extra instruction of another program (Memo) in the execution message | `ForbiddenInstruction` (6022) |
 | `verify_proposal` used in place of `verify_proposal_cpi` | `ForbiddenInstruction` (6022) |
 | `verify_proposal_cpi` as a top-level instruction | `NotInvokedViaCpi` (6048) |
-| `[assert_account_hash, verify_proposal_cpi, proposal_approve]` | vote lands, about 127k CU |
+| `[assert_account_hash, assert_program_deploy_slot(signer program), verify_proposal_cpi, proposal_approve]` | vote lands, about 82k CU, 1,052 bytes |
 
-The relayed transaction is 1,730 bytes, so it needs a v1 (4 KB) transaction: the authorization
-message repeats every account key inline, which a lookup table cannot shrink.
+The script relays a v1 transaction, but the size does not require one: `Execute` takes the
+message's keys as accounts in place of repeating them in its data, and the same relay is 1,040
+bytes as a legacy transaction.
 
-**Vector** — `scripts/e2e-vector.cjs`, also on a fork of devnet, where Vector is deployed. It
-defaults to port 8999, so point it at the same fork:
+**Vector** — `scripts/e2e-vector.cjs`, also on a fork of devnet, where Vector and its Ed25519
+verifier are deployed. Both are SBPF v3 programs with static syscalls, so the fork needs those
+features on (`--features-all`), and this program has to be deployed with a 4.4+ `solana` CLI over
+RPC. The script defaults to port 8999, so point it at the same fork:
 
 ```bash
+surfpool start --network devnet --features-all --no-tui --no-deploy --no-studio -y   # terminal 1
+solana program deploy target/deploy/squads_clear_signing.so --use-rpc \
+  --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 RPC_URL=http://127.0.0.1:8899 node scripts/e2e-vector.cjs
 ```
 
@@ -598,10 +652,10 @@ RPC_URL=http://127.0.0.1:8899 node scripts/e2e-vector.cjs
 | Extra System transfer sub-instruction | `ForbiddenInstruction` (6022) |
 | `verify_proposal_cpi` as a top-level instruction | `NotInvokedViaCpi` (6048) |
 | A second `Passthrough` voting on proposal #2, after or before the verified one | `ForbiddenDriverInstruction` (6055) |
-| `[Advance, Passthrough{assert_account_hash, verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 49k CU, 847 bytes (legacy transaction) |
+| `[Verify, Advance, Passthrough{assert_account_hash, assert_program_deploy_slot(Vector), assert_program_deploy_slot(Ed25519 verifier), verify_proposal_cpi, proposal_approve}]`, member = vector account | vote lands, about 89k CU, 1,097 bytes (legacy transaction) |
 | The same with Compute Budget instructions at top level | vote lands |
 | Member = a vector account's system PDA: vote on the wrong proposal, then the honest vote | `VoteProposalMismatch` (6026), then the vote lands |
-| Two signers in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 63k CU |
+| Two signers (two `Verify`s) in one `Advance` and `Passthrough`, one of them the member, in either order | vote lands, about 94k CU, 1,202 bytes (legacy transaction) |
 
 Not covered by either script: malformed driver framing, a member that signs the transaction, and
 votes other than approve. The parsers' framing rules are unit-tested with hand-built fixtures.
@@ -754,13 +808,13 @@ vote: no Compute Budget instruction.
 
 ## Repo layout
 
-- `programs/squads-clear-signing/src/lib.rs` — entrypoint, accounts, IDL-visible arg types (`verify_proposal`, `verify_proposal_cpi`, `verify_buffer_hash`, `assert_account_hash`, `assert_program_revision`)
+- `programs/squads-clear-signing/src/lib.rs` — entrypoint, accounts, IDL-visible arg types (`verify_proposal`, `verify_proposal_cpi`, `verify_buffer_hash`, `assert_account_hash`, `assert_program_revision`, `assert_program_deploy_slot`)
 - `programs/squads-clear-signing/src/squads.rs` — mirrored Squads v4 layouts (VaultTransaction, Proposal header), discriminators
 - `programs/squads-clear-signing/src/validation.rs` — pure validation logic (message diff, ALT resolution, buffer/program/account hashing, top-level and embedded shape checks) + unit tests
 - `programs/squads-clear-signing/src/errors.rs` — granular failure codes
 - `programs/squads-clear-signing/tests/mainnet_fixture.rs` — decodes a real mainnet VaultTransaction
 - `scripts/e2e.cjs` / `run-e2e.sh` — simple system-transfer proposal, tampered vs honest approval
-- `scripts/e2e-assert.cjs` — on-chain cases for `assert_account_hash` / `assert_program_revision`
+- `scripts/e2e-assert.cjs` — on-chain cases for the `assert_*` instructions
 - `scripts/e2e-eps.cjs` — vote through the ed25519 programmatic signer on a local devnet fork
 - `scripts/e2e-vector.cjs` — vote through Vector on a local devnet fork
 - `scripts/e2e-super.sh` — full super-squads bundle (upgrade + verify + idl) with buffer-hash + v1

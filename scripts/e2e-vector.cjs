@@ -5,20 +5,34 @@
  * single program for every signing scheme; the Ed25519 scheme is used here)
  * and clear-signed by `verify_proposal_cpi`.
  *
- * A Vector account is a PDA `["vector", [scheme], sha256(key)]` of the Vector
- * program, controlled by an off-chain key that never signs a Solana
- * transaction. Its data is `nonce[32] seed[32] scheme bump system_bump pad`
- * followed by the scheme's identity (the 32-byte public key for Ed25519).
- * Each account also has a "system PDA" `[vector address]` of the Vector
- * program, which is owned by the System program. Every transaction is
- * `[Advance, Passthrough]`, both top-level:
- *   - Advance      data `[0x00]{next_key, signature}*` (Ed25519: no next key,
- *                  64-byte signature), accounts `[vector (w).., instructions
- *                  sysvar]`. The message is SHA256 of the instructions sysvar
- *                  with this Advance's data after the discriminator cut out;
- *                  each listed account signs SHA256(message || nonce ||
- *                  vector address || next_key), which becomes its next nonce.
- *                  So one signature covers the whole transaction.
+ * A Vector account is a PDA `["vector", sha256(verifier || identity)]` of the
+ * Vector program, controlled by an off-chain key that never signs a Solana
+ * transaction. Vector checks no signature itself: the account names a
+ * VERIFIER program, the one that checks its signing scheme. Its data is the
+ * 112-byte header `nonce[32] seed[32] verifier[32] created u64 bump
+ * system_bump pad[6]` followed by the identity as the verifier reads it (the
+ * 32-byte public key for Ed25519). Each account also has a "system PDA"
+ * `[vector address]` of the Vector program, which is owned by the System
+ * program.
+ * Every transaction is `[Verify.., Advance, Passthrough]`, all top-level:
+ *   - Verify       one per signer, right before the Advance and in its order;
+ *                  an instruction of the signer's VERIFIER program. Data
+ *                  `[0x00]signature` (or `[0x01]next_key, signature` for a
+ *                  scheme whose key rotates; Ed25519 has none), accounts
+ *                  `[vector, message]`, both read-only. The message is an
+ *                  address only: 32 bytes that every signer signs, behind the
+ *                  prefix `"vector:"`. On its own a Verify means nothing.
+ *   - Advance      data `[0x00][valid_until u64 LE]` (the last slot the
+ *                  transaction may land in, u64::MAX for none), accounts
+ *                  `[vector (w).., instructions sysvar]`. It recomputes the
+ *                  message: SHA256 of the instructions sysvar's instructions
+ *                  without the Verifys (which hold the signatures), up to and
+ *                  including the trailing index of the Advance; then, for each
+ *                  signer in order, SHA256(message || nonce || what its Verify
+ *                  holds before the signature). It requires each Verify to be
+ *                  of the account's verifier, on the account and on that
+ *                  message, and stores the message as each account's next
+ *                  nonce. So one signature covers the whole transaction.
  *   - Passthrough  data `[0x01][num_signers][signs-as per signer: 0 = the
  *                  vector account, 1 = its system PDA][count]{num_accounts u8,
  *                  data_len u16, data}*`, accounts `[instructions sysvar,
@@ -35,7 +49,8 @@
  * checks that Passthrough's sub-instruction list (consumed exactly): only this
  * program's instructions and the expected vote, and this very invocation.
  * One Advance authorizes every later Passthrough of the transaction, so every
- * OTHER top-level instruction of the Vector program must be an Advance.
+ * OTHER top-level instruction of the Vector program must be an Advance. The
+ * Verifys belong to the verifier programs and are not restricted.
  *
  * Flow:
  *   1. generate three ed25519 identities and initialize their Vector accounts:
@@ -66,32 +81,36 @@
  *           under the same Advance                    -> ForbiddenDriverInstruction
  *        f2. the same second Passthrough BEFORE the verified one
  *                                                     -> ForbiddenDriverInstruction
- *   5. HONEST: [Advance, Passthrough{assert_account_hash(multisig),
- *      verify_proposal_cpi(chain truth), proposal_approve}] -> must succeed,
- *      the proposal must list the member in `approved`. The one Advance is a
- *      sibling Vector instruction and must not trip the sibling rule.
+ *   5. HONEST: [Verify, Advance, Passthrough{assert_account_hash(multisig),
+ *      assert_program_deploy_slot(Vector), assert_program_deploy_slot(the
+ *      Ed25519 verifier), verify_proposal_cpi(chain truth), proposal_approve}]
+ *      -> must succeed, the proposal must list the member in `approved`. The
+ *      one Advance is a sibling Vector instruction and must not trip the
+ *      sibling rule.
  *   6. HONEST with compute budget instructions at TOP level (allowed there,
  *      not inside the list), on proposal #3:
- *      [SetComputeUnitLimit, Advance, Passthrough{...}, SetComputeUnitPrice]
+ *      [SetComputeUnitLimit, Verify, Advance, Passthrough{...}, SetComputeUnitPrice]
  *   7. execute vault transaction #1 (wallet) and confirm the transfer landed
  *   8. B. member = a vector account's SYSTEM PDA (signs-as 1), on msB:
  *        sys-b. vote on the decoy, honest shown       -> VoteProposalMismatch
  *        sys-honest. the honest approval              -> must succeed
  *      The system PDA is left unfunded (0 lamports, no account): the script
  *      prints its balance, so a run shows whether Squads needs it funded.
- *   9. C. TWO signers in one Passthrough (two vector accounts in the Advance
- *      and in the Passthrough's signer list), only A being the Squads member:
+ *   9. C. TWO signers in one Passthrough (two Verifys, two vector accounts in
+ *      the Advance and in the Passthrough's signer list), only A being the
+ *      Squads member:
  *        multi-1. signers [C, A] on #4                -> must succeed
  *        multi-2. signers [A, C] on #5                -> must succeed
  *   Every success case prints its compute units, its size and whether it fits
  *   a legacy transaction (it is sent as one).
  *
- * Not covered: a second Advance in one transaction. Each Advance signs a
- * digest of the whole instructions sysvar except its own data, so two
- * Advances would each have to sign the other's signature.
+ * Not covered: a second Advance in one transaction (each one's message
+ * covers the other's Verifys' signatures, so only one can succeed), and nonce
+ * accounts (a signature over a separate nonce chain of the vector).
  *
  * Requirements: a LOCAL fork of DEVNET (surfpool `--network devnet`), where
- * both Squads v4 and Vector (74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv) are
+ * Squads v4, Vector (DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib) and its
+ * Ed25519 verifier (HDNyTFV8Z7UKeyDiYbPGtcZu6GcpnXyhVvgDJ3tdvnEM) are
  * deployed, with the clear-signing program deployed on the fork. This script
  * refuses to run against a non-local RPC.
  *
@@ -118,15 +137,20 @@ const WALLET_PATH = process.env.WALLET || path.join(ROOT, "keys", "e2e-wallet.js
 const IDL = JSON.parse(fs.readFileSync(path.join(ROOT, "idl", "squads_clear_signing.json")));
 const IS_LOCAL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(RPC_URL);
 
-const VECTOR_PROGRAM_ID = new PublicKey("74mXFW7BSAAwc6zQC2uYKuDcWnz17HHXMWqLnEeg9BJv");
+const VECTOR_PROGRAM_ID = new PublicKey("DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib");
+/** The Ed25519 verifier: the program a vector account of an Ed25519 key names. */
+const ED25519_VERIFIER = new PublicKey("HDNyTFV8Z7UKeyDiYbPGtcZu6GcpnXyhVvgDJ3tdvnEM");
 const LOADER_V3 = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const VECTOR_ADVANCE = 0;
 const VECTOR_PASSTHROUGH = 1;
 const VECTOR_INITIALIZE = 2;
-const SCHEME_ED25519 = 1;
+const VERIFY_NO_NEXT_KEY = 0; // a Verify's first byte: the identity stays
 const SIGNS_AS_VECTOR = 0;
 const SIGNS_AS_SYSTEM = 1;
-const VECTOR_HEADER_LEN = 68; // nonce[32] seed[32] scheme bump system_bump pad
+const VECTOR_HEADER_LEN = 112; // nonce[32] seed[32] verifier[32] created u64 bump system_bump pad[6]
+const VALID_UNTIL_LEN = 8;
+const NEVER_EXPIRES = Buffer.alloc(VALID_UNTIL_LEN, 0xff); // valid_until = u64::MAX
+const SIGNED_PREFIX = Buffer.from("vector:");
 const SIG_LEN = 64;
 const MAX_TX_SIZE = 1232;
 
@@ -139,18 +163,20 @@ const sha256 = (...parts) => {
   return h.digest();
 };
 
-// --- Vector client (mirrors sdk/ts/src/{scheme,instructions,digest}.ts) -----
+// --- Vector client (mirrors sdk/ts/src/{scheme,instructions,message}.ts) ----
 
-/** The off-chain identity: an ed25519 key that signs digests, never
+/** The off-chain identity: an ed25519 key that signs messages, never
  *  transactions. `pda` is the vector account, `systemPda` its system PDA. */
 function generateIdentity() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
   const identity = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
-  const seed = sha256(identity);
-  const [pda, bump] = PublicKey.findProgramAddressSync(
-    [Buffer.from("vector"), Buffer.from([SCHEME_ED25519]), seed], VECTOR_PROGRAM_ID);
+  // The address commits to the verifier and the identity.
+  const seed = sha256(ED25519_VERIFIER.toBuffer(), identity);
+  const [pda, bump] = PublicKey.findProgramAddressSync([Buffer.from("vector"), seed], VECTOR_PROGRAM_ID);
   const [systemPda, systemBump] = PublicKey.findProgramAddressSync([pda.toBuffer()], VECTOR_PROGRAM_ID);
-  return { identity, seed, pda, bump, systemPda, systemBump, sign: (digest) => crypto.sign(null, digest, privateKey) };
+  // The key signs `"vector:" || message`, never the message alone.
+  const sign = (message) => crypto.sign(null, Buffer.concat([SIGNED_PREFIX, message]), privateKey);
+  return { identity, seed, pda, bump, systemPda, systemBump, sign };
 }
 
 function vectorInitializeIx(payer, id) {
@@ -160,21 +186,33 @@ function vectorInitializeIx(payer, id) {
       { pubkey: payer, isSigner: true, isWritable: true },
       { pubkey: id.pda, isSigner: false, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: ED25519_VERIFIER, isSigner: false, isWritable: false },
     ],
-    data: Buffer.concat([Buffer.from([VECTOR_INITIALIZE, SCHEME_ED25519]), id.identity]),
+    data: Buffer.concat([Buffer.from([VECTOR_INITIALIZE]), id.identity]),
   });
 }
 
-/** One Advance for every identity in `ids`; Ed25519 has no next key, so the
- *  data is the discriminator and one signature per account, in order. */
-function vectorAdvanceIx(ids, signatures) {
+/** The Verify of `id` on `message` (32 bytes, passed as an address): an
+ *  instruction of its verifier program. Ed25519 has no next key. */
+function vectorVerifyIx(id, message, signature) {
+  return new TransactionInstruction({
+    programId: ED25519_VERIFIER,
+    keys: [id.pda, new PublicKey(message)].map((pubkey) => ({ pubkey, isSigner: false, isWritable: false })),
+    data: Buffer.concat([Buffer.from([VERIFY_NO_NEXT_KEY]), signature]),
+  });
+}
+
+/** One Advance for every identity in `ids`, with no expiry. It carries no
+ *  signature: those are in the Verifys right before it, one per account, in
+ *  this order. */
+function vectorAdvanceIx(ids) {
   return new TransactionInstruction({
     programId: VECTOR_PROGRAM_ID,
     keys: [
       ...ids.map((id) => ({ pubkey: id.pda, isSigner: false, isWritable: true })),
       { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
     ],
-    data: Buffer.concat([Buffer.from([VECTOR_ADVANCE]), ...signatures]),
+    data: Buffer.concat([Buffer.from([VECTOR_ADVANCE]), NEVER_EXPIRES]),
   });
 }
 
@@ -259,14 +297,17 @@ async function fetchNonce(connection, id) {
   return Buffer.from(info.data.subarray(0, 32));
 }
 
-/** Build and sign `[...before, Advance, ...between, Passthrough{subInstructions},
- *  ...after]` as a legacy transaction. `signers` is the Passthrough's signer
- *  list `[{id, system}]`; the Advance lists each of their vector accounts
- *  once, in that order. Compile once with placeholder signatures to learn the
- *  exact sysvar bytes, hash them without the Advance's data into the message,
- *  have each identity sign SHA256(message || its nonce || its address), then
- *  patch the signatures in. Returns the digests (the accounts' next nonces)
- *  aligned with `ids`. */
+/** Build and sign `[...before, Verify.., Advance, ...between,
+ *  Passthrough{subInstructions}, ...after]` as a legacy transaction. `signers`
+ *  is the Passthrough's signer list `[{id, system}]`; the Advance lists each of
+ *  their vector accounts once, in that order, and each gets one Verify.
+ *  Compile once with a placeholder message and empty signatures to learn the
+ *  exact sysvar bytes (the flags of every account are the same whatever the
+ *  message: a Verify lists its accounts read-only). The message is SHA256 of
+ *  the instructions without the Verifys, from the first one to the trailing
+ *  index of the Advance, then for each signer SHA256(message || its nonce ||
+ *  its Verify's data without the signature). Every identity signs
+ *  "vector:" || message, and the message becomes every account's next nonce. */
 async function buildVectorTx(connection, wallet, signers, subInstructions, opts = {}) {
   const { before = [], between = [], after = [] } = opts;
   const ids = signers.map((s) => s.id).filter((id, i, all) => all.indexOf(id) === i);
@@ -274,24 +315,27 @@ async function buildVectorTx(connection, wallet, signers, subInstructions, opts 
   for (const id of ids) nonces.push(await fetchNonce(connection, id));
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
   const passthroughIx = vectorPassthroughIx(signers, subInstructions, opts);
-  const compile = (signatures) => {
+  const compile = (message, signatures) => {
     const tx = new Transaction().add(
-      ...before, vectorAdvanceIx(ids, signatures), ...between, passthroughIx, ...after);
+      ...before,
+      ...ids.map((id, i) => vectorVerifyIx(id, message, signatures[i])),
+      vectorAdvanceIx(ids), ...between, passthroughIx, ...after);
     tx.recentBlockhash = blockhash;
     tx.feePayer = wallet.publicKey;
     return tx;
   };
-  const advanceIndex = before.length;
+  const verifyIndex = before.length;
+  const advanceIndex = verifyIndex + ids.length;
+  const placeholder = Keypair.generate().publicKey.toBuffer();
   const { data, offsets } = instructionsSysvar(
-    compile(ids.map(() => Buffer.alloc(SIG_LEN))).compileMessage(), advanceIndex);
-  const numAccounts = data.readUInt16LE(offsets[advanceIndex]);
-  // Everything after the Advance's discriminator is cut out of the message.
-  const cutStart = offsets[advanceIndex] + 2 + 33 * numAccounts + 32 + 2 + 1;
-  const message = sha256(data.subarray(0, cutStart), data.subarray(cutStart + SIG_LEN * ids.length));
-  const digests = ids.map((id, i) => sha256(message, nonces[i], id.pda.toBuffer()));
-  const tx = compile(ids.map((id, i) => id.sign(digests[i])));
+    compile(placeholder, ids.map(() => Buffer.alloc(SIG_LEN))).compileMessage(), advanceIndex);
+  // Every instruction but the Verifys; the count and offsets that start the
+  // sysvar are not part of it.
+  let message = sha256(data.subarray(offsets[0], offsets[verifyIndex]), data.subarray(offsets[advanceIndex]));
+  for (const nonce of nonces) message = sha256(message, nonce, Buffer.from([VERIFY_NO_NEXT_KEY]));
+  const tx = compile(message, ids.map((id) => id.sign(message)));
   tx.sign(wallet);
-  return { tx, ids, digests, nonces, advanceIndex };
+  return { tx, ids, message, nonces, verifyIndex, advanceIndex, passthroughIndex: advanceIndex + 1 + between.length };
 }
 
 // --- generic helpers ---------------------------------------------------------
@@ -390,6 +434,11 @@ async function main() {
     throw new Error(`Vector (${VECTOR_PROGRAM_ID}) is not a program on ${RPC_URL} — it is deployed on devnet: start the local cluster as a fork of devnet (surfpool start --network devnet)`);
   }
   ok(`Vector loaded at ${VECTOR_PROGRAM_ID.toBase58()}`);
+  const verifierProgram = await connection.getAccountInfo(ED25519_VERIFIER);
+  if (!verifierProgram || !verifierProgram.executable) {
+    throw new Error(`the Ed25519 verifier (${ED25519_VERIFIER}) is not a program on ${RPC_URL} — it is deployed on devnet next to Vector`);
+  }
+  ok(`Ed25519 verifier loaded at ${ED25519_VERIFIER.toBase58()}`);
 
   // --- 1. the programmatic signers ---------------------------------------------
   step("initializing Vector accounts for three fresh ed25519 identities");
@@ -399,9 +448,9 @@ async function main() {
     const info = await connection.getAccountInfo(id.pda);
     const d = Buffer.from(info.data);
     if (!info.owner.equals(VECTOR_PROGRAM_ID) || d.length !== VECTOR_HEADER_LEN + 32 ||
-        !d.subarray(32, 64).equals(id.seed) || d[64] !== SCHEME_ED25519 || d[65] !== id.bump ||
-        d[66] !== id.systemBump || !d.subarray(VECTOR_HEADER_LEN).equals(id.identity)) {
-      throw new Error("vector account does not have the expected layout nonce[32] seed[32] scheme bump system_bump pad || identity[32]");
+        !d.subarray(32, 64).equals(id.seed) || !d.subarray(64, 96).equals(ED25519_VERIFIER.toBuffer()) ||
+        d[104] !== id.bump || d[105] !== id.systemBump || !d.subarray(VECTOR_HEADER_LEN).equals(id.identity)) {
+      throw new Error("vector account does not have the expected layout nonce[32] seed[32] verifier[32] created u64 bump system_bump pad[6] || identity[32]");
     }
     ok(`${role}: identity ${bs58.encode(id.identity)} -> vector account ${id.pda.toBase58()}, system PDA ${id.systemPda.toBase58()}`);
     return id;
@@ -509,8 +558,25 @@ async function main() {
   const approveIx = (p) => multisig.instructions.proposalApprove({
     multisigPda: p.ms.multisigPda, transactionIndex: p.index, member: p.ms.member,
   });
-  /** The honest list: [assert_account_hash(multisig), verify_proposal_cpi, proposal_approve]. */
-  const honestList = async (p) => [await assertMultisigIx(p.ms), await verifyCpiIx(p), approveIx(p)];
+  /** assert_program_deploy_slot for `programKey`, with the slot read from chain:
+   *  pins the driver's current deployment from inside its own instruction list. */
+  const deploySlotIx = async (programKey) => {
+    const info = await connection.getAccountInfo(programKey);
+    const programData = new PublicKey(info.data.subarray(4, 36));
+    const slot = (await connection.getAccountInfo(programData)).data.readBigUInt64LE(4);
+    return program.methods
+      .assertProgramDeploySlot({ program: programKey, expectedSlot: new anchor.BN(slot.toString()) })
+      .accounts({ program: programKey, programData })
+      .instruction();
+  };
+  /** The honest list: [assert_account_hash(multisig), assert_program_deploy_slot(Vector),
+   *  assert_program_deploy_slot(Ed25519 verifier), verify_proposal_cpi, proposal_approve].
+   *  The member's signature is only as good as both programs: Vector, and the
+   *  verifier its account names. */
+  const honestList = async (p) => [
+    await assertMultisigIx(p.ms), await deploySlotIx(VECTOR_PROGRAM_ID), await deploySlotIx(ED25519_VERIFIER),
+    await verifyCpiIx(p), approveIx(p),
+  ];
 
   const fetchProposal = (p) => multisig.accounts.Proposal.fromAccountAddress(connection, p.proposal);
   /** Nothing may have changed: no vote on any of `proposals`, nonce not advanced. */
@@ -563,10 +629,10 @@ async function main() {
     }
   };
 
-  /** A success case: [...before, Advance, Passthrough{honest list for `c.p`},
-   *  ...after] signed by `c.signers` must land as a legacy transaction, record
-   *  the member's approval on `c.p` only, and move every signer's nonce to the
-   *  digest it signed. Returns whether it passed. */
+  /** A success case: [...before, Verify.., Advance, Passthrough{honest list
+   *  for `c.p`}, ...after] signed by `c.signers` must land as a legacy
+   *  transaction, record the member's approval on `c.p` only, and move every
+   *  signer's nonce to the message they signed. Returns whether it passed. */
   const runHonest = async (c) => {
     step(`${c.name}: ${c.shape} — must succeed`);
     try {
@@ -578,7 +644,7 @@ async function main() {
       const fits = size <= MAX_TX_SIZE;
       console.log(`  transaction size: ${size} / ${MAX_TX_SIZE} bytes — ${fits ? "fits a LEGACY transaction, no address lookup table needed" : "does NOT fit a legacy transaction"}`);
       console.log(`    ${message.accountKeys.length} static account keys, 1 signature (the fee payer; the member never signs),`);
-      console.log(`    instruction data: Advance ${message.compiledInstructions[built.advanceIndex].data.length} + Passthrough ${message.compiledInstructions[built.advanceIndex + 1].data.length} bytes`);
+      console.log(`    instruction data: ${built.ids.length} Verify x ${message.compiledInstructions[built.verifyIndex].data.length} + Advance ${message.compiledInstructions[built.advanceIndex].data.length} + Passthrough ${message.compiledInstructions[built.passthroughIndex].data.length} bytes`);
       if (!fits) throw new Error(`transaction is ${size} bytes (> ${MAX_TX_SIZE}); needs v0 + an address lookup table`);
       if (message.accountKeys.slice(0, message.header.numRequiredSignatures).some((k) => k.equals(member))) {
         throw new Error("the member signs the transaction");
@@ -595,9 +661,9 @@ async function main() {
       for (const decoy of c.decoys) {
         if ((await fetchProposal(decoy)).approved.length !== 0) throw new Error("the decoy proposal got a vote");
       }
-      for (const [i, id] of built.ids.entries()) {
-        if (!(await fetchNonce(connection, id)).equals(built.digests[i])) {
-          throw new Error(`the nonce of vector account ${id.pda.toBase58()} is not the digest it signed`);
+      for (const id of built.ids) {
+        if (!(await fetchNonce(connection, id)).equals(built.message)) {
+          throw new Error(`the nonce of vector account ${id.pda.toBase58()} is not the message it signed`);
         }
       }
       if (!(res.record?.meta?.logMessages || []).some((l) => l.includes("clear-signing OK (cpi)"))) {
@@ -618,11 +684,13 @@ async function main() {
   const tampered = honestA.expected.map((ix) => ({ ...ix, data: Buffer.from(ix.data) }));
   tampered[0].data[7] ^= 0xff; // corrupt the u64 lamports amount of the transfer
   const foreignIx = SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: wallet.publicKey, lamports: 0 });
-  // Index of the failing top-level instruction: 1 = the Passthrough (the error
-  // surfaces from its CPI), 0 = verify_proposal_cpi sent on its own.
-  const PASSTHROUGH = 1;
+  // Index of the failing top-level instruction: 2 = the Passthrough of
+  // [Verify, Advance, Passthrough] (the error surfaces from its CPI), 0 =
+  // verify_proposal_cpi sent on its own.
+  const PASSTHROUGH = 2;
   // A second Passthrough of the Vector program, voting on the decoy. On its
-  // own Vector accepts it: the one Advance signs the whole transaction.
+  // own Vector accepts it: the one Advance's message covers the whole
+  // transaction.
   const decoyPassthroughIx = vectorPassthroughIx([signerA], [approveIx(decoyA)]);
   const untouchedA = { id: idA, proposals: [honestA, decoyA] };
   const negativeCases = [
@@ -680,16 +748,16 @@ async function main() {
   // --- 5. A: HONEST approval -----------------------------------------------------
   const approved = await runHonest({
     name: "honest",
-    label: "vector ACCOUNT approves via [Advance, Passthrough], clear-signed by verify_proposal_cpi (the Advance sibling is allowed)",
-    shape: "[Advance, Passthrough{assert_account_hash(multisig), verify_proposal_cpi, proposal_approve}]",
+    label: "vector ACCOUNT approves via [Verify, Advance, Passthrough], clear-signed by verify_proposal_cpi (the Verify and Advance siblings are allowed)",
+    shape: "[Verify, Advance, Passthrough{assert_account_hash(multisig), assert_program_deploy_slot(Vector, verifier), verify_proposal_cpi, proposal_approve}]",
     signers: [signerA], p: honestA, decoys: [decoyA],
   });
 
   // --- 6. A: HONEST, compute budget at top level ----------------------------------
   await runHonest({
     name: "budget",
-    label: "compute budget instructions at top level next to [Advance, Passthrough] are accepted",
-    shape: "[SetComputeUnitLimit, Advance, Passthrough{assert, verify_proposal_cpi(#3), approve #3}, SetComputeUnitPrice]",
+    label: "compute budget instructions at top level next to [Verify, Advance, Passthrough] are accepted",
+    shape: "[SetComputeUnitLimit, Verify, Advance, Passthrough{asserts, verify_proposal_cpi(#3), approve #3}, SetComputeUnitPrice]",
     signers: [signerA], p: budgetA, decoys: [decoyA],
     opts: {
       before: [ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 })],
@@ -738,8 +806,8 @@ async function main() {
   });
   await runHonest({
     name: "sys-honest",
-    label: "a vector account's SYSTEM PDA (signs-as 1) approves via [Advance, Passthrough], clear-signed by verify_proposal_cpi",
-    shape: "[Advance, Passthrough(signs as system PDA){assert_account_hash(multisig), verify_proposal_cpi, proposal_approve}]",
+    label: "a vector account's SYSTEM PDA (signs-as 1) approves via [Verify, Advance, Passthrough], clear-signed by verify_proposal_cpi",
+    shape: "[Verify, Advance, Passthrough(signs as system PDA){asserts, verify_proposal_cpi, proposal_approve}]",
     signers: [signerB], p: honestB, decoys: [decoyB],
   });
 
@@ -747,13 +815,13 @@ async function main() {
   await runHonest({
     name: "multi-1",
     label: "two signers [C, A] in one Advance + Passthrough, only A (second) is the Squads member",
-    shape: "[Advance{C, A}, Passthrough(signers C, A){assert_account_hash(multisig), verify_proposal_cpi(#4), approve #4}]",
+    shape: "[Verify(C), Verify(A), Advance{C, A}, Passthrough(signers C, A){asserts, verify_proposal_cpi(#4), approve #4}]",
     signers: [signerC, signerA], p: multi1A, decoys: [decoyA],
   });
   await runHonest({
     name: "multi-2",
     label: "two signers [A, C] in one Advance + Passthrough, only A (first) is the Squads member",
-    shape: "[Advance{A, C}, Passthrough(signers A, C){assert_account_hash(multisig), verify_proposal_cpi(#5), approve #5}]",
+    shape: "[Verify(A), Verify(C), Advance{A, C}, Passthrough(signers A, C){asserts, verify_proposal_cpi(#5), approve #5}]",
     signers: [signerA, signerC], p: multi2A, decoys: [decoyA],
   });
 
