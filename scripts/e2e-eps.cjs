@@ -2,36 +2,40 @@
 /**
  * End-to-end: a Squads v4 vote cast by an **ed25519 programmatic signer** (EPS)
  * and clear-signed with `verify_proposal_cpi`, on a LOCAL fork only (surfpool
- * forking devnet, which has Squads v4 and the three EPS programs).
+ * forking devnet, which has Squads v4 and the EPS program,
+ * Ed255nx6SsXdu34c2k3tJV8qcitpg2CHbW1bmPNLpsDm).
  *
- * The Squads member is a PDA of the EPS signer program
+ * The Squads member is a PDA of the EPS program
  * (`["programmatic-signer", authority]`); it can only sign inside a CPI:
  *
  *   relay tx (v1, fee payer = e2e wallet, the only transaction signature)
- *   └─ Ed25519 Signer `Submit`            data: 0x00 | sig count | 0x01 sig[64] | AUTHORIZATION MESSAGE
- *      └─ Message Executor `Execute`      data: 0x00 | EXECUTION MESSAGE          (PDA promoted to signer)
- *         ├─ Nonce `Advance`              (replay protection; nonce authority = the PDA)
- *         ├─ assert_account_hash(multisig account, owner Squads)
- *         ├─ verify_proposal_cpi(args from chain)       accounts: proposal, transaction, instructions sysvar, member
- *         └─ Squads proposal_approve(multisig, member = PDA, proposal)
+ *   └─ EPS `Execute`       data: 0x03 | signatures | relay signers | header | nonce | instructions
+ *      │                   accounts: the execution message's keys, in order
+ *      ├─ (ConsumeNonce)   instruction 0: a marker, not invoked; the nonce advances
+ *      ├─ assert_account_hash(multisig account, owner Squads)
+ *      ├─ assert_program_deploy_slot(EPS program)
+ *      ├─ verify_proposal_cpi(args from chain)       accounts: proposal, transaction, instructions sysvar, member
+ *      └─ Squads proposal_approve(multisig, member = PDA, proposal)
  *
- * Both messages are Solana v1 messages (0x81 prefix). The authorization
- * message has exactly one instruction (the Execute), a zero lifetime, and is
- * what the cold authority key signs (raw ed25519 over the message bytes). The
- * execution message's lifetime is the current value of the EPS nonce account;
- * it is the tail of the Execute data, which is the tail of the authorization
- * message, which is the tail of the Submit data. `verify_proposal_cpi` takes
- * no location: it reads the top-level `Submit` from the instructions sysvar,
- * walks that framing to the execution message, and requires it to contain
- * this exact invocation and otherwise only clear-signing instructions plus
- * the expected vote `[multisig, member, proposal]`.
+ * The cold authority key signs the **execution message**: a Solana v1 message
+ * (0x81 prefix) whose lifetime is the current value of the EPS nonce account,
+ * whose first instruction is `ConsumeNonce(nonce authority = the PDA, nonce
+ * account)` and whose signers are the PDA and the authority. The message is
+ * not sent: `Execute` carries its header, nonce and instructions, takes its
+ * keys as accounts, rebuilds it and verifies the signature (raw ed25519 over
+ * the message bytes). `verify_proposal_cpi` takes no location: it reads the
+ * top-level `Execute` from the instructions sysvar, walks its data to the
+ * instruction list, and requires the list after the marker to contain this
+ * exact invocation and otherwise only clear-signing instructions plus the
+ * expected vote `[multisig, member, proposal]`.
  *
  * Flow:
  *   1. generate an ed25519 authority, derive its programmatic-signer PDA
  *   2. create a Squads v4 multisig, threshold 1: the PDA is the only voter, the
  *      e2e wallet may only initiate/execute; fund vault 0; create vault
  *      transaction #1 (0.001 SOL transfer) + proposal, and a second one, #2
- *   3. create an EPS nonce account whose authority is the PDA
+ *   3. create an EPS nonce account (owned by the EPS program) whose authority
+ *      is the PDA
  *   4. expected-failure cases, each recorded on-chain (skipPreflight) with the
  *      exact custom error raised by the clear-signing program, no vote on
  *      either proposal, nonce not consumed:
@@ -42,7 +46,7 @@
  *        d. top-level-only `verify_proposal` in place of
  *           `verify_proposal_cpi`                          -> must fail; the code is reported
  *           (observed: ForbiddenInstruction — it applies the top-level shape
- *           rule to the relay transaction, whose only instruction is `Submit`)
+ *           rule to the relay transaction, whose only instruction is `Execute`)
  *        e. verify_proposal_cpi as a top-level instruction,
  *           wallet as member                               -> NotInvokedViaCpi (6048)
  *   5. expected-success case: must succeed; proposal #1 lists the PDA in
@@ -83,16 +87,16 @@ const IS_LOCAL = (() => {
 })();
 const POLL_MS = 400;
 
-const EPS_SIGNER = new PublicKey("EdSigVfK1DkeMrjFNDMjwfQaJPhPTtX7jW8uPv3oKEgN");
-const EPS_EXECUTOR = new PublicKey("ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR");
-const EPS_NONCE = new PublicKey("Noncediea1fH12usShuQAz28UhgAeuE5Maf32LsMUQB");
+const EPS = new PublicKey("Ed255nx6SsXdu34c2k3tJV8qcitpg2CHbW1bmPNLpsDm");
 const SLOT_HASHES = new PublicKey("SysvarS1otHashes111111111111111111111111111");
 const MEMO = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const NONCE_LEN = 72; // nonce [32] | authority [32] | initialize_slot u64
-const [TRANSITION_SIGNER] = PublicKey.findProgramAddressSync([Buffer.from("transition-signer")], EPS_EXECUTOR);
+// EPS instruction discriminators.
+const INITIALIZE_NONCE = 0;
+const EXECUTE = 3;
+const CONSUME_NONCE = 4;
 
 const V1_PREFIX = 0x81;
-const V1_FIXED = 42; // prefix, 3-byte header, u32 config mask, 32-byte lifetime, ix count, address count
 const LEGACY_LIMIT = 1232;
 const V1_LIMIT = 4096;
 
@@ -108,8 +112,7 @@ const J = (o) => JSON.stringify(o, (k, v) => (typeof v === "bigint" ? Number(v) 
  * Compile instructions into a v1 message with an empty config.
  * Key order: signers (the first is always writable — every message needs one
  * writable signer), writable non-signers, then readonly non-signers with the
- * invoked programs first. For the authorization message this reproduces the
- * layout of `spl_ed25519_signer_client::message::authorization_message`.
+ * invoked programs first.
  * Signer privilege comes from `signers` only, never from instruction metas.
  */
 function compileV1({ signers, instructions, lifetime }) {
@@ -138,62 +141,95 @@ function compileV1({ signers, instructions, lifetime }) {
   };
   const numSigners = writableSigners.length + readonlySigners.length;
 
-  const headers = [];
-  const payloads = [];
-  for (const ix of instructions) {
+  const compiled = instructions.map((ix) => {
     const programIndex = indexOf(ix.programId);
     if (programIndex === 0) throw new Error("a program cannot be the first (fee payer) key");
-    const len = Buffer.alloc(2);
-    len.writeUInt16LE(ix.data.length);
-    headers.push(Buffer.from([programIndex, ix.keys.length]), len);
-    payloads.push(Buffer.from(ix.keys.map((m) => indexOf(m.pubkey))), Buffer.from(ix.data));
-  }
-  const bytes = Buffer.concat([
-    Buffer.from([V1_PREFIX, numSigners, readonlySigners.length, readonly.length]),
-    Buffer.alloc(4), // config mask: none
-    Buffer.from(lifetime),
-    Buffer.from([instructions.length, keys.length]),
-    ...keys.map((k) => k.toBuffer()),
-    ...headers,
-    ...payloads,
-  ]);
-  if (bytes[0] !== V1_PREFIX || lifetime.length !== 32) throw new Error("bad v1 message");
+    return { programIndex, accounts: ix.keys.map((m) => indexOf(m.pubkey)), data: Buffer.from(ix.data) };
+  });
+  const header = [numSigners, readonlySigners.length, readonly.length];
+  if (lifetime.length !== 32) throw new Error("bad v1 message");
   return {
-    bytes,
+    bytes: serializeV1({ header, lifetime, keys, compiled }),
     keys,
+    header,
+    lifetime: Buffer.from(lifetime),
+    compiled,
     isSigner: (i) => i < numSigners,
     isWritable: (i) => ordered[i].writable,
   };
 }
 
-/** Message Executor `Execute`, as `spl_message_executor_client::instruction::execute`. */
-function executeIx({ nonceAccount, nonceAuthority, executionMessage }) {
+/** The wire form of a v1 message with an empty config: what the authority signs. */
+function serializeV1({ header, lifetime, keys, compiled }) {
+  const headers = [];
+  const payloads = [];
+  for (const ix of compiled) {
+    const len = Buffer.alloc(2);
+    len.writeUInt16LE(ix.data.length);
+    headers.push(Buffer.from([ix.programIndex, ix.accounts.length]), len);
+    payloads.push(Buffer.from(ix.accounts), ix.data);
+  }
+  return Buffer.concat([
+    Buffer.from([V1_PREFIX, ...header]),
+    Buffer.alloc(4), // config mask: none
+    Buffer.from(lifetime),
+    Buffer.from([compiled.length, keys.length]),
+    ...keys.map((k) => k.toBuffer()),
+    ...headers,
+    ...payloads,
+  ]);
+}
+
+/** compact-u16: 7 bits per byte, low bits first. */
+function shortU16(n) {
+  const out = [];
+  for (;;) {
+    const byte = n & 0x7f;
+    n >>= 7;
+    if (n === 0) { out.push(byte); return Buffer.from(out); }
+    out.push(byte | 0x80);
+  }
+}
+
+/** EPS `ConsumeNonce`: the marker every execution message starts with. */
+function consumeNonceIx({ nonceAuthority, nonceAccount }) {
   return new TransactionInstruction({
-    programId: EPS_EXECUTOR,
+    programId: EPS,
     keys: [
       { pubkey: nonceAuthority, isSigner: true, isWritable: false },
       { pubkey: nonceAccount, isSigner: false, isWritable: true },
-      { pubkey: EPS_NONCE, isSigner: false, isWritable: false },
-      { pubkey: TRANSITION_SIGNER, isSigner: false, isWritable: false },
-      ...executionMessage.keys.map((pubkey, i) => ({
-        pubkey, isSigner: executionMessage.isSigner(i), isWritable: executionMessage.isWritable(i),
-      })),
     ],
-    data: Buffer.concat([Buffer.from([0]), executionMessage.bytes]),
+    data: Buffer.from([CONSUME_NONCE]),
   });
 }
 
-/** Ed25519 Signer `Submit`, as `spl_ed25519_signer_client::instruction::submit`. */
-function submitIx({ authorizationMessage, signatures }) {
+/**
+ * EPS `Execute`, as `spl_programmatic_signer_core::instruction::execute` with
+ * no relay signers. `signatures` are `{ index, signature }`, `index` being the
+ * signing authority's position among the message's keys. The accounts are the
+ * message's keys; one is writable only if the message writes to it and it is
+ * the nonce account or an account of an invoked instruction.
+ */
+function executeIx({ message, signatures }) {
+  const used = new Set([message.compiled[0].accounts[1]]);
+  for (const ix of message.compiled.slice(1)) for (const i of ix.accounts) used.add(i);
   return new TransactionInstruction({
-    programId: EPS_SIGNER,
-    keys: authorizationMessage.keys.map((pubkey, i) => ({
-      pubkey, isSigner: false, isWritable: authorizationMessage.isWritable(i),
+    programId: EPS,
+    keys: message.keys.map((pubkey, i) => ({
+      pubkey, isSigner: false, isWritable: used.has(i) && message.isWritable(i),
     })),
     data: Buffer.concat([
-      Buffer.from([0, signatures.length]),
-      ...signatures.map((s) => Buffer.concat([Buffer.from([1]), Buffer.from(s)])),
-      authorizationMessage.bytes,
+      Buffer.from([EXECUTE, signatures.length]),
+      ...signatures.map((s) => Buffer.concat([Buffer.from([s.index]), Buffer.from(s.signature)])),
+      Buffer.from([0]), // relay signers: none
+      Buffer.from(message.header),
+      message.lifetime,
+      Buffer.from([message.compiled.length]),
+      ...message.compiled.map((ix) => Buffer.concat([
+        Buffer.from([ix.programIndex]),
+        shortU16(ix.accounts.length), Buffer.from(ix.accounts),
+        shortU16(ix.data.length), ix.data,
+      ])),
     ]),
   });
 }
@@ -246,13 +282,12 @@ async function main() {
 
   const programId = new PublicKey(IDL.address);
   for (const [name, id] of [
-    ["squads_clear_signing", programId], ["Squads v4", multisig.PROGRAM_ID], ["EPS signer", EPS_SIGNER],
-    ["EPS executor", EPS_EXECUTOR], ["EPS nonce", EPS_NONCE],
+    ["squads_clear_signing", programId], ["Squads v4", multisig.PROGRAM_ID], ["EPS", EPS],
   ]) {
     const acct = await connection.getAccountInfo(id);
     if (!acct?.executable) throw new Error(`${name} program ${id.toBase58()} not found on this cluster`);
   }
-  ok("clear-signing, Squads v4 and EPS signer/executor/nonce programs present");
+  ok("clear-signing, Squads v4 and EPS programs present");
   const hasMemo = !!(await connection.getAccountInfo(MEMO))?.executable;
 
   const provider = new anchor.AnchorProvider(connection, new anchor.Wallet(wallet), { commitment: "confirmed" });
@@ -321,11 +356,11 @@ async function main() {
   step("generating an ed25519 authority and deriving its programmatic-signer PDA");
   const authority = Keypair.generate();
   const [memberPda] = PublicKey.findProgramAddressSync(
-    [Buffer.from("programmatic-signer"), authority.publicKey.toBuffer()], EPS_SIGNER,
+    [Buffer.from("programmatic-signer"), authority.publicKey.toBuffer()], EPS,
   );
   ok(`authority (cold key): ${authority.publicKey.toBase58()}`);
   ok(`member (PDA):         ${memberPda.toBase58()}`);
-  const signAuthorization = (bytes) => ed25519.sign(bytes, authority.secretKey.subarray(0, 32));
+  const signMessage = (bytes) => ed25519.sign(bytes, authority.secretKey.subarray(0, 32));
 
   // --- 2. multisig, vault transaction #1, decoy #2 ----------------------------
   step("creating Squads v4 multisig (threshold 1; PDA = only voter, wallet = initiate + execute)");
@@ -389,21 +424,21 @@ async function main() {
       newAccountPubkey: nonceKeypair.publicKey,
       lamports: await connection.getMinimumBalanceForRentExemption(NONCE_LEN),
       space: NONCE_LEN,
-      programId: EPS_NONCE,
+      programId: EPS,
     }),
-    new TransactionInstruction({ // Nonce `Initialize`
-      programId: EPS_NONCE,
+    new TransactionInstruction({ // EPS `InitializeNonce`
+      programId: EPS,
       keys: [
         { pubkey: nonceKeypair.publicKey, isSigner: false, isWritable: true },
         { pubkey: memberPda, isSigner: false, isWritable: false },
         { pubkey: SLOT_HASHES, isSigner: false, isWritable: false },
       ],
-      data: Buffer.from([0]),
+      data: Buffer.from([INITIALIZE_NONCE]),
     }),
   ], [wallet, nonceKeypair]);
   const readNonce = async () => {
     const acct = await connection.getAccountInfo(nonceKeypair.publicKey);
-    if (!acct || !acct.owner.equals(EPS_NONCE) || acct.data.length !== NONCE_LEN) throw new Error("bad nonce account");
+    if (!acct || !acct.owner.equals(EPS) || acct.data.length !== NONCE_LEN) throw new Error("bad nonce account");
     if (!new PublicKey(acct.data.subarray(32, 64)).equals(memberPda)) throw new Error("nonce authority is not the PDA");
     return Buffer.from(acct.data.subarray(0, 32));
   };
@@ -466,41 +501,58 @@ async function main() {
 
   // --- the EPS envelope ---------------------------------------------------------
   /**
-   * Walk a `Submit`'s data the way the signer program deserializes it and
-   * return the execution message — an independent check of the envelope this
-   * script builds (single authority, zero config masks).
+   * Walk an `Execute`'s data the way the program deserializes it and rebuild
+   * the message it will verify the signatures over, from the instruction's
+   * accounts — an independent check of the envelope this script builds.
    */
-  const executionMessageOf = (data) => {
-    let o = 2;
-    if (data[0] !== 0) throw new Error("not a Submit");
-    for (let i = 0; i < data[1]; i++) o += data[o] === 1 ? 65 : 1;
-    if (data[o] !== V1_PREFIX || data[o + 40] !== 1) throw new Error("bad authorization message");
-    const table = o + V1_FIXED;
-    const header = table + 32 * data[o + 41];
-    const program = new PublicKey(data.subarray(table + 32 * data[header], table + 32 * data[header] + 32));
-    const executeData = data.subarray(header + 4 + data[header + 1]);
-    if (!program.equals(EPS_EXECUTOR) || executeData.length !== data.readUInt16LE(header + 2) || executeData[0] !== 0) {
-      throw new Error("the authorization message's instruction is not an Execute");
+  const signedMessageOf = (execute) => {
+    const data = execute.data;
+    if (data[0] !== EXECUTE) throw new Error("not an Execute");
+    let o = 2 + 65 * data[1];
+    o += 1 + data[o];
+    const header = [...data.subarray(o, o + 3)];
+    const lifetime = data.subarray(o + 3, o + 35);
+    o += 35;
+    const readShort = () => {
+      let value = 0;
+      for (let shift = 0; ; shift += 7) {
+        const byte = data[o++];
+        value |= (byte & 0x7f) << shift;
+        if (!(byte & 0x80)) return value;
+      }
+    };
+    const compiled = [];
+    for (let n = data[o++]; n > 0; n--) {
+      const programIndex = data[o++];
+      const numAccounts = readShort();
+      const accounts = [...data.subarray(o, o + numAccounts)];
+      o += numAccounts;
+      const dataLen = readShort();
+      compiled.push({ programIndex, accounts, data: data.subarray(o, o + dataLen) });
+      o += dataLen;
     }
-    return executeData.subarray(1);
+    if (o !== data.length) throw new Error("trailing bytes after the instruction list");
+    return serializeV1({ header, lifetime, keys: execute.keys.map((k) => k.pubkey), compiled });
   };
 
   /**
-   * Build the top-level `Submit` for the inner instructions: execution message
-   * (lifetime = current nonce, signer = the PDA) -> Execute -> authorization
-   * message (signer = authority) -> signature -> Submit.
+   * Build the top-level `Execute` for the inner instructions: execution
+   * message (lifetime = current nonce, instruction 0 = ConsumeNonce, signers =
+   * the PDA and its authority) -> the authority's signature -> Execute.
    */
-  const buildSubmit = async (inner) => {
-    const executionMessage = compileV1({ signers: [memberPda], instructions: inner, lifetime: await readNonce() });
-    const execute = executeIx({ nonceAccount: nonceKeypair.publicKey, nonceAuthority: memberPda, executionMessage });
-    const authorizationMessage = compileV1({
-      signers: [authority.publicKey], instructions: [execute], lifetime: Buffer.alloc(32),
+  const buildExecute = async (inner) => {
+    const message = compileV1({
+      signers: [memberPda, authority.publicKey],
+      instructions: [
+        consumeNonceIx({ nonceAuthority: memberPda, nonceAccount: nonceKeypair.publicKey }), ...inner,
+      ],
+      lifetime: await readNonce(),
     });
-    const submit = submitIx({
-      authorizationMessage, signatures: [signAuthorization(authorizationMessage.bytes)],
-    });
-    if (!executionMessageOf(submit.data).equals(executionMessage.bytes)) throw new Error("envelope self-check failed");
-    return { executionMessage, execute, authorizationMessage, submit };
+    const index = message.keys.findIndex((k) => k.equals(authority.publicKey));
+    const execute = executeIx({ message, signatures: [{ index, signature: signMessage(message.bytes) }] });
+    if (!signedMessageOf(execute).equals(message.bytes)) throw new Error("envelope self-check failed");
+    if (execute.keys.some((k) => k.isSigner)) throw new Error("the Execute must need no transaction signer");
+    return { message, execute };
   };
 
   const fetchProposal = (p) => multisig.accounts.Proposal.fromAccountAddress(connection, p);
@@ -524,9 +576,9 @@ async function main() {
       .instruction();
   };
   const honestInner = async () => [
-    assertMultisigIx, await deploySlotIx(EPS_SIGNER), await verifyCpiIx(), approveIx(honest.index),
+    assertMultisigIx, await deploySlotIx(EPS), await verifyCpiIx(), approveIx(honest.index),
   ];
-  const viaEps = async (inner) => sendV1([(await buildSubmit(inner)).submit]);
+  const viaEps = async (inner) => sendV1([(await buildExecute(inner)).execute]);
 
   const negatives = [
     {
@@ -599,15 +651,14 @@ async function main() {
   }
 
   // --- 5. honest case --------------------------------------------------------------
-  step("case success: [assert_account_hash(multisig), verify_proposal_cpi(chain truth), proposal_approve] via EPS — must succeed");
+  step("case success: [assert_account_hash(multisig), assert_program_deploy_slot(EPS), verify_proposal_cpi(chain truth), proposal_approve] via EPS — must succeed");
   try {
     const nonceBefore = await readNonce();
-    const built = await buildSubmit(await honestInner());
-    const sizes = smallerVersionSizes(built.submit, wallet.publicKey);
-    info(`execution message:     ${built.executionMessage.bytes.length} bytes, ${built.executionMessage.keys.length} keys`);
-    info(`authorization message: ${built.authorizationMessage.bytes.length} bytes, ${built.authorizationMessage.keys.length} keys (signed by the authority)`);
-    info(`Submit data:           ${built.submit.data.length} bytes, ${built.submit.keys.length} accounts`);
-    const res = await sendV1([built.submit]);
+    const built = await buildExecute(await honestInner());
+    const sizes = smallerVersionSizes(built.execute, wallet.publicKey);
+    info(`execution message: ${built.message.bytes.length} bytes, ${built.message.keys.length} keys (signed by the authority, not sent)`);
+    info(`Execute data:      ${built.execute.data.length} bytes, ${built.execute.keys.length} accounts`);
+    const res = await sendV1([built.execute]);
     const meta = await fetchMeta(res.sig);
     if (res.err) {
       (meta.logMessages || []).forEach((l) => info(l));
@@ -627,10 +678,9 @@ async function main() {
     info(`tx ${res.sig}`);
     info(`compute units consumed: ${Number(meta.computeUnitsConsumed)}`);
     info(`transaction size:       ${res.size} bytes, version 1 (limit ${V1_LIMIT})`);
-    info(`why v1: the same relay is ${sizes.legacy} bytes as a legacy tx and ${sizes.v0} bytes as v0 with every `
-      + `account in an address lookup table (limit ${LEGACY_LIMIT}); the Submit data alone is ${built.submit.data.length} bytes, `
-      + `because the authorization message repeats every account key inline`);
-    if (sizes.v0 <= LEGACY_LIMIT) problems.push("v0 + ALT would have fit; the v1 claim is wrong");
+    info(`the same relay is ${sizes.legacy} bytes as a legacy tx and ${sizes.v0} bytes as v0 with every account in an `
+      + `address lookup table (limit ${LEGACY_LIMIT}): ${sizes.legacy <= LEGACY_LIMIT ? "a legacy tx would fit"
+        : sizes.v0 <= LEGACY_LIMIT ? "it needs v0 with a lookup table, or v1" : "it needs v1"}`);
     record("success", "clear-signed approval by the programmatic signer", problems.length === 0, problems.length
       ? problems.join("; ")
       : `approved by ${memberPda.toBase58()}, status ${proposal.status.__kind}; `

@@ -119,8 +119,8 @@ pub mod squads_clear_signing {
     /// descends from. Two drivers are recognised:
     ///
     /// - the **ed25519 programmatic signer**: the top-level instruction is its
-    ///   `Submit`, and the list is the execution message handed to the
-    ///   message executor;
+    ///   `Execute`, and the list is the instructions of the signed execution
+    ///   message after the `ConsumeNonce` marker;
     /// - **Vector**: the top-level instruction is a `Passthrough` of the
     ///   Vector program, signing as the member (a vector account or its
     ///   system PDA). No other instruction of that program may appear in the
@@ -184,12 +184,17 @@ pub mod squads_clear_signing {
         // Each driver invokes its listed instructions directly, at a fixed
         // depth below its own top-level instruction.
         let expected_height = if driver.program_id == validation::ED25519_SIGNER_PROGRAM_ID {
-            // Submit -> Execute -> listed instruction. Every Submit needs its
-            // own signed authorization, so the rest of the transaction is
-            // not restricted.
-            let message = validation::eps_execution_message(&driver.data)?;
-            validation::validate_embedded_v1_message(message, &own_data, &expectation)?;
-            TRANSACTION_LEVEL_STACK_HEIGHT + 2
+            // Execute -> listed instruction. Every Execute needs the
+            // authority's signature over its own message, so the rest of the
+            // transaction is not restricted.
+            validation::validate_eps_execute(
+                &driver.data,
+                &driver.accounts,
+                &driver.program_id,
+                &own_data,
+                &expectation,
+            )?;
+            TRANSACTION_LEVEL_STACK_HEIGHT + 1
         } else if driver.program_id == validation::VECTOR_PROGRAM_ID {
             // Passthrough -> listed instruction. The member signs this CPI
             // without signing the transaction, so it is one of the addresses

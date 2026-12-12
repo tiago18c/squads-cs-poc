@@ -500,34 +500,29 @@ fn check_shape_instruction(
 // by whoever builds the payload can be aimed at look-alike bytes (an address
 // table, another instruction's data) that the driver does not execute.
 
-/// The ed25519 programmatic signer program: verifies the authority's
-/// signature over an authorization message and CPIs the executor with the
-/// authority's PDA as signer.
+/// The ed25519 programmatic signer program: its `Execute` verifies the
+/// authority's signature over an execution message, advances a nonce, and
+/// CPIs every instruction of that message after the first, signing as the
+/// authority's PDA.
 pub const ED25519_SIGNER_PROGRAM_ID: Pubkey =
-    pubkey!("EdSigVfK1DkeMrjFNDMjwfQaJPhPTtX7jW8uPv3oKEgN");
-
-/// The message executor the ed25519 signer hands its promoted signers to: it
-/// CPIs every instruction of the execution message, in order.
-pub const MESSAGE_EXECUTOR_PROGRAM_ID: Pubkey =
-    pubkey!("ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR");
+    pubkey!("Ed255nx6SsXdu34c2k3tJV8qcitpg2CHbW1bmPNLpsDm");
 
 /// The Vector program: one program for every signature scheme. It checks no
 /// signature itself: each vector account names a verifier program, whose
 /// top-level `Verify` instructions sit right before the `Advance`.
 pub const VECTOR_PROGRAM_ID: Pubkey = pubkey!("DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib");
 
-/// ed25519 signer `Submit` / message executor `Execute` discriminators.
-const SUBMIT_DISCRIMINATOR: u8 = 0;
-const EXECUTE_DISCRIMINATOR: u8 = 0;
+/// ed25519 signer `Execute` / `ConsumeNonce` discriminators.
+const EPS_EXECUTE_DISCRIMINATOR: u8 = 3;
+const EPS_CONSUME_NONCE_DISCRIMINATOR: u8 = 4;
+/// An ed25519 signature entry of `Execute`: account index, then signature.
+const EPS_SIGNATURE_ENTRY_SIZE: usize = 1 + 64;
+/// `Execute` fields between the relay signers and the instruction list: the
+/// message header and the expected nonce.
+const EPS_HEADER_AND_NONCE_SIZE: usize = 3 + 32;
 /// Vector `Advance` / `Passthrough` discriminators.
 const VECTOR_ADVANCE_DISCRIMINATOR: u8 = 0;
 const VECTOR_PASSTHROUGH_DISCRIMINATOR: u8 = 1;
-
-/// Version prefix byte of a serialized Solana v1 message (SIMD-0385).
-const V1_MESSAGE_PREFIX: u8 = 0x81;
-/// Fixed part of a v1 message: prefix, 3-byte header, u32 config mask,
-/// 32-byte lifetime specifier, instruction count, address count.
-const V1_FIXED_SIZE: usize = 42;
 
 fn bad_driver() -> Error {
     error!(ClearSigningError::MalformedDriverInstruction)
@@ -537,35 +532,31 @@ fn malformed() -> Error {
     error!(ClearSigningError::MalformedEmbeddedInstructions)
 }
 
-/// The fixed part and address table of a v1 message with a zero config mask
-/// (a non-zero mask adds variable-size fields; neither program accepts one
-/// here). `rest` is everything after the address table.
-struct V1Prelude<'a> {
-    num_signers: usize,
-    num_instructions: usize,
-    addresses: &'a [u8],
-    rest: &'a [u8],
+/// Split `n` bytes off the front of `bytes`.
+fn take(bytes: &[u8], n: usize) -> Option<(&[u8], &[u8])> {
+    (bytes.len() >= n).then(|| bytes.split_at(n))
 }
 
-impl<'a> V1Prelude<'a> {
-    fn parse(m: &'a [u8]) -> Option<Self> {
-        if m.len() < V1_FIXED_SIZE || m[0] != V1_MESSAGE_PREFIX || m[4..8] != [0u8; 4] {
-            return None;
+/// Split a compact-u16 length (1 to 3 bytes, 7 bits each, low bits first)
+/// off the front of `bytes`. Only the shortest encoding of a value is
+/// accepted.
+fn take_short_u16(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut value = 0usize;
+    for (i, &byte) in bytes.iter().take(3).enumerate() {
+        value |= usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            let padded = i > 0 && byte == 0;
+            let overflows = i == 2 && byte > 0x03;
+            return (!padded && !overflows).then(|| (value, &bytes[i + 1..]));
         }
-        let end = V1_FIXED_SIZE + 32 * usize::from(m[41]);
-        Some(Self {
-            num_signers: usize::from(m[1]),
-            num_instructions: usize::from(m[40]),
-            addresses: m.get(V1_FIXED_SIZE..end)?,
-            rest: &m[end..],
-        })
     }
+    None
+}
 
-    fn key(&self, index: u8) -> Option<Pubkey> {
-        let start = usize::from(index) * 32;
-        let bytes = self.addresses.get(start..start + 32)?;
-        Some(Pubkey::new_from_array(bytes.try_into().unwrap()))
-    }
+/// Split a compact-u16 length and that many bytes off the front of `bytes`.
+fn take_short_vec(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = take_short_u16(bytes)?;
+    take(rest, len)
 }
 
 /// The member of a `verify_proposal_cpi` must be a programmatic signer, not a
@@ -588,105 +579,85 @@ pub fn require_programmatic_member(
     Ok(())
 }
 
-/// Parse the data of an ed25519 signer `Submit` instruction and return the
-/// serialized **execution message**: the v1 message whose instructions the
-/// executor will CPI.
-///
-/// ```text
-/// Submit data:  0x00 | n | n * (0x00 | 0x01 signature[64]) | authorization message
-/// authorization message (v1, config mask 0, exactly one instruction):
-///               ... | addresses | { program_id_index, num_accounts, data_len u16 }
-///               | account indexes | Execute data
-/// Execute data: 0x00 | execution message
-/// ```
-///
-/// Every field is walked from the start and the data must be consumed
-/// exactly, mirroring the signer program's own exact deserialization. The
-/// authorization message's single instruction must target the message
-/// executor's `Execute`.
-pub fn eps_execution_message(submit_data: &[u8]) -> Result<&[u8]> {
-    let (&discriminator, rest) = submit_data.split_first().ok_or_else(bad_driver)?;
-    require!(
-        discriminator == SUBMIT_DISCRIMINATOR,
-        ClearSigningError::MalformedDriverInstruction
-    );
-    let (&num_signatures, mut rest) = rest.split_first().ok_or_else(bad_driver)?;
-    for _ in 0..num_signatures {
-        let (&tag, after) = rest.split_first().ok_or_else(bad_driver)?;
-        rest = match tag {
-            0 => after,
-            1 => after.get(64..).ok_or_else(bad_driver)?,
-            _ => return Err(bad_driver()),
-        };
-    }
-
-    let authorization = V1Prelude::parse(rest).ok_or_else(bad_driver)?;
-    require!(
-        authorization.num_instructions == 1,
-        ClearSigningError::MalformedDriverInstruction
-    );
-    let header = authorization.rest.get(..4).ok_or_else(bad_driver)?;
-    let program_id = authorization.key(header[0]).ok_or_else(bad_driver)?;
-    let num_accounts = usize::from(header[1]);
-    let data_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
-    let execute_data = authorization
-        .rest
-        .get(4 + num_accounts..)
-        .ok_or_else(bad_driver)?;
-    require!(
-        execute_data.len() == data_len && program_id == MESSAGE_EXECUTOR_PROGRAM_ID,
-        ClearSigningError::MalformedDriverInstruction
-    );
-    let (&discriminator, execution_message) = execute_data.split_first().ok_or_else(bad_driver)?;
-    require!(
-        discriminator == EXECUTE_DISCRIMINATOR,
-        ClearSigningError::MalformedDriverInstruction
-    );
-    Ok(execution_message)
-}
-
 fn finish_embedded(votes: usize, found_self: bool) -> Result<()> {
     require!(found_self, ClearSigningError::EmbeddedSelfInstructionMissing);
     require!(votes >= 1, ClearSigningError::MissingVoteInstruction);
     Ok(())
 }
 
-/// Apply the shape rule to every instruction of a serialized Solana **v1
-/// message** (the execution message of the ed25519 programmatic signer):
+/// Apply the shape rule to the instructions an ed25519 signer `Execute` will
+/// CPI, parsed from its top-level instruction:
 ///
 /// ```text
-/// 0x81 | num_required_signatures, num_readonly_signed, num_readonly_unsigned
-///      | config mask u32 (must be 0) | lifetime [32] | num_instructions | num_addresses
-///      | addresses [32 * num_addresses]
-///      | headers   [num_instructions * { program_id_index, num_accounts, data_len u16 }]
-///      | payloads  [per instruction: account indexes, then data]
+/// data:     0x03 | n | n * { account_index u8, signature [64] }
+///                | r | r * relay_signer_index u8
+///                | num_required_signatures, num_readonly_signed, num_readonly_unsigned
+///                | expected_nonce [32]
+///                | k | k * { program_id_index u8,
+///                            compact-u16 count, account indexes,
+///                            compact-u16 length, data }
+/// accounts: the account keys of the signed execution message, in order
 /// ```
 ///
-/// `message` must be exactly the message. An account is a signer of an
-/// embedded instruction iff its index is below `num_required_signatures`.
-/// The list must also contain this very invocation (`own_data`).
-pub fn validate_embedded_v1_message(
-    message: &[u8],
+/// The signed message is not in the data: the program rebuilds it from the
+/// header, the nonce, the instruction's accounts and the instruction list,
+/// and verifies the signatures over that. So every index is an index into
+/// `accounts`.
+///
+/// The first instruction is the `ConsumeNonce` marker of the signer program,
+/// which the program requires and does not invoke; the shape rule applies to
+/// every instruction after it. Data must be consumed exactly, as the program
+/// itself requires. The list must also contain this very invocation
+/// (`own_data`).
+///
+/// The program promotes an account to a signer of its CPIs only below
+/// `num_required_signatures`, and there only a relay signer (a transaction
+/// signer) or the PDA of an authority that signed the message. The rule here
+/// takes the first condition alone. That is enough for the member, the one
+/// account whose signature the rule asks about: it signs this CPI without
+/// signing the transaction, so the program is signing as it, and does so in
+/// every instruction that lists it.
+pub fn validate_eps_execute(
+    data: &[u8],
+    accounts: &[anchor_lang::solana_program::instruction::AccountMeta],
+    driver_program: &Pubkey,
     own_data: &[u8],
     expectation: &VoteExpectation,
 ) -> Result<()> {
-    let m = V1Prelude::parse(message).ok_or_else(malformed)?;
-    let mut cursor = 4 * m.num_instructions;
-    let headers = m.rest.get(..cursor).ok_or_else(malformed)?;
+    let (&discriminator, rest) = data.split_first().ok_or_else(bad_driver)?;
+    require!(
+        discriminator == EPS_EXECUTE_DISCRIMINATOR,
+        ClearSigningError::MalformedDriverInstruction
+    );
+    let (&num_signatures, rest) = rest.split_first().ok_or_else(bad_driver)?;
+    let (_, rest) = take(rest, EPS_SIGNATURE_ENTRY_SIZE * usize::from(num_signatures))
+        .ok_or_else(bad_driver)?;
+    let (&num_relay_signers, rest) = rest.split_first().ok_or_else(bad_driver)?;
+    let (_, rest) = take(rest, usize::from(num_relay_signers)).ok_or_else(bad_driver)?;
+    let (header, rest) = take(rest, EPS_HEADER_AND_NONCE_SIZE).ok_or_else(bad_driver)?;
+    let num_signers = usize::from(header[0]);
+    let (&num_instructions, mut rest) = rest.split_first().ok_or_else(bad_driver)?;
 
+    let key = |index: u8| accounts.get(usize::from(index)).map(|meta| meta.pubkey);
     let mut votes = 0;
     let mut found_self = false;
-    for (i, header) in headers.chunks_exact(4).enumerate() {
-        let program_id = m.key(header[0]).ok_or_else(malformed)?;
-        let num_accounts = usize::from(header[1]);
-        let data_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        let indexes = m.rest.get(cursor..cursor + num_accounts).ok_or_else(malformed)?;
-        cursor += num_accounts;
-        let ix_data = m.rest.get(cursor..cursor + data_len).ok_or_else(malformed)?;
-        cursor += data_len;
+    for i in 0..usize::from(num_instructions) {
+        let (&program_index, after) = rest.split_first().ok_or_else(malformed)?;
+        let (indexes, after) = take_short_vec(after).ok_or_else(malformed)?;
+        let (ix_data, after) = take_short_vec(after).ok_or_else(malformed)?;
+        rest = after;
+        let program_id = key(program_index).ok_or_else(malformed)?;
         // Every referenced account must resolve, even ones the rule ignores.
         for &index in indexes {
-            m.key(index).ok_or_else(malformed)?;
+            key(index).ok_or_else(malformed)?;
+        }
+        if i == 0 {
+            // The marker the program consumes instead of invoking.
+            require!(
+                program_id == *driver_program && ix_data == [EPS_CONSUME_NONCE_DISCRIMINATOR],
+                ClearSigningError::MalformedDriverInstruction
+            );
+            continue;
         }
         check_shape_instruction(
             i,
@@ -694,7 +665,7 @@ pub fn validate_embedded_v1_message(
             ix_data,
             |n| {
                 let index = *indexes.get(n)?;
-                Some((m.key(index)?, usize::from(index) < m.num_signers))
+                Some((key(index)?, usize::from(index) < num_signers))
             },
             expectation,
             false,
@@ -702,10 +673,7 @@ pub fn validate_embedded_v1_message(
         )?;
         found_self |= program_id == expectation.self_program && ix_data == own_data;
     }
-    require!(
-        cursor == m.rest.len(),
-        ClearSigningError::EmbeddedTrailingBytes
-    );
+    require!(rest.is_empty(), ClearSigningError::EmbeddedTrailingBytes);
     finish_embedded(votes, found_self)
 }
 
@@ -1390,216 +1358,261 @@ mod tests {
         )
     }
 
-    /// Serialize a v1 message: `signers` first in the key table.
-    fn v1_message(signers: &[Pubkey], ixs: &[TestIx]) -> Vec<u8> {
+    /// The ed25519 signer program and a nonce account, in the tests.
+    const EPS: u8 = 150;
+    const NONCE: u8 = 151;
+
+    fn short_u16(n: usize) -> Vec<u8> {
+        let mut out = vec![];
+        let mut rem = n;
+        loop {
+            let byte = (rem & 0x7f) as u8;
+            rem >>= 7;
+            if rem == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// ed25519 signer `Execute` around `ixs`, with the `ConsumeNonce` marker
+    /// put first: `signers` lead the accounts, `num_signatures` signature
+    /// entries and `relay` precede the header.
+    fn eps_execute_with(
+        signers: &[Pubkey],
+        num_signatures: usize,
+        relay: &[u8],
+        ixs: &[TestIx],
+    ) -> (Vec<u8>, Vec<AccountMeta>) {
         let mut keys: Vec<Pubkey> = signers.to_vec();
-        let mut index = |k: &Pubkey, keys: &mut Vec<Pubkey>| -> u8 {
+        let mut index = |k: &Pubkey| -> u8 {
             if let Some(i) = keys.iter().position(|x| x == k) {
                 return i as u8;
             }
             keys.push(*k);
             (keys.len() - 1) as u8
         };
-        let mut headers = vec![];
-        let mut payloads = vec![];
-        for (program, accounts, data) in ixs {
-            let idxs: Vec<u8> = accounts.iter().map(|a| index(a, &mut keys)).collect();
-            headers.push(index(program, &mut keys));
-            headers.push(idxs.len() as u8);
-            headers.extend_from_slice(&(data.len() as u16).to_le_bytes());
-            payloads.extend_from_slice(&idxs);
-            payloads.extend_from_slice(data);
+        let marker = (pk(EPS), vec![signers[0], pk(NONCE)], vec![4u8]);
+        let mut list = vec![(ixs.len() + 1) as u8];
+        for (program, accounts, ix_data) in std::iter::once(&marker).chain(ixs) {
+            let indexes: Vec<u8> = accounts.iter().map(&mut index).collect();
+            list.push(index(program));
+            list.extend(short_u16(indexes.len()));
+            list.extend_from_slice(&indexes);
+            list.extend(short_u16(ix_data.len()));
+            list.extend_from_slice(ix_data);
         }
-        let mut m = vec![0x81, signers.len() as u8, 0, 0];
-        m.extend_from_slice(&0u32.to_le_bytes());
-        m.extend_from_slice(&[0xAB; 32]);
-        m.push(ixs.len() as u8);
-        m.push(keys.len() as u8);
-        for k in &keys {
-            m.extend_from_slice(k.as_ref());
+        let mut data = vec![3u8, num_signatures as u8];
+        for i in 0..num_signatures {
+            data.push(i as u8);
+            data.extend_from_slice(&[0x55; 64]);
         }
-        m.extend_from_slice(&headers);
-        m.extend_from_slice(&payloads);
-        m
+        data.push(relay.len() as u8);
+        data.extend_from_slice(relay);
+        data.extend_from_slice(&[signers.len() as u8, 0, 0]);
+        data.extend_from_slice(&[0xAB; 32]);
+        data.extend_from_slice(&list);
+        // No signer flags: the programmatic signer is promoted only in the CPI.
+        let metas = keys.iter().map(|k| AccountMeta::new(*k, false)).collect();
+        (data, metas)
     }
 
-    fn v1(signers: &[Pubkey], ixs: &[TestIx]) -> Result<()> {
-        validate_embedded_v1_message(&v1_message(signers, ixs), OWN, &expectation())
+    /// The member's PDA and its authority as signers, one signature.
+    fn eps_execute(ixs: &[TestIx]) -> (Vec<u8>, Vec<AccountMeta>) {
+        eps_execute_with(&[pk(103), pk(105)], 1, &[], ixs)
+    }
+
+    fn eps_check(data: &[u8], metas: &[AccountMeta]) -> u32 {
+        code(validate_eps_execute(data, metas, &pk(EPS), OWN, &expectation()))
+    }
+
+    fn eps(ixs: &[TestIx]) -> Result<()> {
+        let (data, metas) = eps_execute(ixs);
+        validate_eps_execute(&data, &metas, &pk(EPS), OWN, &expectation())
     }
 
     #[test]
-    fn v1_accepts_verify_plus_vote() {
-        v1(&[pk(103)], &[embedded_self(), embedded_vote(pk(102))]).unwrap();
+    fn eps_accepts_verify_plus_vote() {
+        eps(&[embedded_self(), embedded_vote(pk(102))]).unwrap();
         // Other instructions of this program (e.g. assert_*) are fine too.
         let assert_ix = (pk(100), vec![pk(55)], b"assert".to_vec());
-        v1(&[pk(103)], &[assert_ix, embedded_self(), embedded_vote(pk(102))]).unwrap();
+        eps(&[assert_ix, embedded_self(), embedded_vote(pk(102))]).unwrap();
+        // The list is found past any number of signatures and relay signers.
+        for (num_signatures, relay) in [(0, &[][..]), (2, &[]), (1, &[1]), (3, &[0, 1, 2])] {
+            let (data, metas) = eps_execute_with(
+                &[pk(103), pk(105), pk(106)],
+                num_signatures,
+                relay,
+                &[embedded_self(), embedded_vote(pk(102))],
+            );
+            validate_eps_execute(&data, &metas, &pk(EPS), OWN, &expectation()).unwrap();
+        }
+        // Lengths of 128 and more take a second length byte.
+        let long = (pk(100), vec![pk(55)], vec![7u8; 300]);
+        eps(&[long, embedded_self(), embedded_vote(pk(102))]).unwrap();
     }
 
     #[test]
-    fn v1_rejects_bad_content() {
-        let signers = [pk(103)];
+    fn eps_rejects_bad_content() {
         // Vote on another proposal.
         assert_eq!(
-            code(v1(&signers, &[embedded_self(), embedded_vote(pk(66))])),
+            code(eps(&[embedded_self(), embedded_vote(pk(66))])),
             err_code(ClearSigningError::VoteProposalMismatch)
         );
         // No vote.
         assert_eq!(
-            code(v1(&signers, &[embedded_self()])),
+            code(eps(&[embedded_self()])),
             err_code(ClearSigningError::MissingVoteInstruction)
         );
         // A foreign program next to the vote.
         let foreign = (pk(200), vec![], b"x".to_vec());
         assert_eq!(
-            code(v1(&signers, &[embedded_self(), embedded_vote(pk(102)), foreign])),
+            code(eps(&[embedded_self(), embedded_vote(pk(102)), foreign])),
             err_code(ClearSigningError::ForbiddenInstruction)
         );
+        // The signer program's own nonce instructions, which it lets a list
+        // invoke, are not this program's or the vote.
+        for nonce_ix in [vec![0u8], vec![2], [vec![1u8], vec![0; 8]].concat()] {
+            let own = (pk(EPS), vec![pk(103), pk(NONCE), pk(66)], nonce_ix);
+            assert_eq!(
+                code(eps(&[embedded_self(), embedded_vote(pk(102)), own])),
+                err_code(ClearSigningError::ForbiddenInstruction)
+            );
+        }
         // Compute budget is tolerated at top level only, not in an embedded list.
         let budget = (COMPUTE_BUDGET_PROGRAM_ID, vec![], vec![2, 0, 0, 0, 0]);
         assert_eq!(
-            code(v1(&signers, &[budget, embedded_self(), embedded_vote(pk(102))])),
+            code(eps(&[budget, embedded_self(), embedded_vote(pk(102))])),
             err_code(ClearSigningError::ForbiddenInstruction)
         );
         // A second, different Squads vote.
         assert_eq!(
-            code(v1(&signers, &[embedded_self(), embedded_vote(pk(102)), embedded_vote(pk(66))])),
+            code(eps(&[embedded_self(), embedded_vote(pk(102)), embedded_vote(pk(66))])),
             err_code(ClearSigningError::VoteProposalMismatch)
         );
-        // Member outside the signer region of the embedded message.
+        // Member outside the signer region of the execution message.
+        let (data, metas) =
+            eps_execute_with(&[pk(77)], 1, &[], &[embedded_self(), embedded_vote(pk(102))]);
         assert_eq!(
-            code(v1(&[pk(77)], &[embedded_self(), embedded_vote(pk(102))])),
+            eps_check(&data, &metas),
             err_code(ClearSigningError::VoteMemberNotSigner)
         );
         // This invocation is not in the list.
         let other_self = (pk(100), vec![], b"some-other-verify".to_vec());
         assert_eq!(
-            code(v1(&signers, &[other_self, embedded_vote(pk(102))])),
+            code(eps(&[other_self, embedded_vote(pk(102))])),
+            err_code(ClearSigningError::EmbeddedSelfInstructionMissing)
+        );
+        // The same data under another program is not this invocation.
+        let impostor = (pk(200), vec![], OWN.to_vec());
+        assert_eq!(
+            code(eps(&[impostor, embedded_vote(pk(102))])),
+            err_code(ClearSigningError::ForbiddenInstruction)
+        );
+        // Our data followed by an extra byte is a different invocation.
+        let padded = (pk(100), vec![], [OWN, &[0]].concat());
+        assert_eq!(
+            code(eps(&[padded, embedded_vote(pk(102))])),
+            err_code(ClearSigningError::EmbeddedSelfInstructionMissing)
+        );
+        // Only the marker: nothing to find.
+        assert_eq!(
+            code(eps(&[])),
             err_code(ClearSigningError::EmbeddedSelfInstructionMissing)
         );
     }
 
     #[test]
-    fn v1_rejects_bad_framing() {
-        let exp = expectation();
-        let message = v1_message(&[pk(103)], &[embedded_self(), embedded_vote(pk(102))]);
-        let check = |m: &[u8]| code(validate_embedded_v1_message(m, OWN, &exp));
+    fn eps_rejects_bad_framing() {
+        let (data, metas) = eps_execute(&[embedded_self(), embedded_vote(pk(102))]);
+        let bad = err_code(ClearSigningError::MalformedDriverInstruction);
         let malformed = err_code(ClearSigningError::MalformedEmbeddedInstructions);
+        let check = |d: &[u8]| eps_check(d, &metas);
+        // Offsets: one signature entry after the two leading bytes, no relay
+        // signers, then the header and nonce, the count and the marker.
+        let relay = 2 + 65;
+        let count = relay + 1 + 35;
+        let marker = count + 1;
 
-        // Not a v1 message, truncated header, truncated payload.
-        assert_eq!(check(&message[1..]), malformed);
-        assert_eq!(check(&message[..20]), malformed);
-        assert_eq!(check(&message[..message.len() - 1]), malformed);
-        // Trailing bytes after the message.
-        let mut trailing = message.clone();
+        assert_eq!(check(&[]), bad);
+        // Not an Execute.
+        let mut other = data.clone();
+        other[0] = 4;
+        assert_eq!(check(&other), bad);
+        // Cut inside the signatures, the relay signers, the header, and
+        // right before the instruction count.
+        for end in [1, 2, 40, relay, relay + 1, relay + 20, count] {
+            assert_eq!(check(&data[..end]), bad);
+        }
+        // More signatures or relay signers than the data holds.
+        let mut signatures = data.clone();
+        signatures[1] = 200;
+        assert_eq!(check(&signatures), bad);
+        let mut relays = data.clone();
+        relays[relay] = 255;
+        assert_eq!(check(&relays), bad);
+        // Cut inside the list, and an instruction count beyond it.
+        assert_eq!(check(&data[..data.len() - 1]), malformed);
+        assert_eq!(check(&data[..marker + 2]), malformed);
+        let mut more = data.clone();
+        more[count] += 1;
+        assert_eq!(check(&more), malformed);
+        // Trailing bytes after the list, also as a list one instruction short.
+        let mut trailing = data.clone();
         trailing.push(0);
         assert_eq!(
             check(&trailing),
             err_code(ClearSigningError::EmbeddedTrailingBytes)
         );
-        // Non-zero config mask.
-        let mut masked = message.clone();
-        masked[4] = 1;
-        assert_eq!(check(&masked), malformed);
-        // Account index beyond the key table (last payload = vote: 3 indexes + 9 data bytes).
-        let mut oob = message.clone();
-        let n = oob.len();
-        oob[n - 10] = 250;
-        assert_eq!(check(&oob), malformed);
-    }
-
-    /// ed25519 signer `Submit` data around an execution message: `sigs` are the
-    /// per-signer presence flags, `junk_keys` extra authorization-message
-    /// addresses (bytes an attacker fully controls).
-    fn submit_data(execution_message: &[u8], sigs: &[bool], junk_keys: &[[u8; 32]]) -> Vec<u8> {
-        let mut execute = vec![0u8];
-        execute.extend_from_slice(execution_message);
-        // Authorization message: keys = [authority, executor, junk...], one instruction.
-        let mut auth = vec![0x81, sigs.len() as u8, 0, 0];
-        auth.extend_from_slice(&0u32.to_le_bytes());
-        auth.extend_from_slice(&[0; 32]);
-        auth.push(1);
-        auth.push(2 + junk_keys.len() as u8);
-        auth.extend_from_slice(pk(103).as_ref());
-        auth.extend_from_slice(MESSAGE_EXECUTOR_PROGRAM_ID.as_ref());
-        for k in junk_keys {
-            auth.extend_from_slice(k);
-        }
-        auth.extend_from_slice(&[1, 1]);
-        auth.extend_from_slice(&(execute.len() as u16).to_le_bytes());
-        auth.push(0);
-        auth.extend_from_slice(&execute);
-
-        let mut data = vec![0u8, sigs.len() as u8];
-        for &present in sigs {
-            if present {
-                data.push(1);
-                data.extend_from_slice(&[0x55; 64]);
-            } else {
-                data.push(0);
-            }
-        }
-        data.extend_from_slice(&auth);
-        data
+        let mut fewer = data.clone();
+        fewer[count] -= 1;
+        assert_eq!(
+            check(&fewer),
+            err_code(ClearSigningError::EmbeddedTrailingBytes)
+        );
+        // The first instruction is not the signer program's ConsumeNonce:
+        // other data, or another program (index 0 is the member).
+        let mut not_consume = data.clone();
+        not_consume[marker + 5] = 0;
+        assert_eq!(check(&not_consume), bad);
+        let mut not_signer = data.clone();
+        not_signer[marker] = 0;
+        assert_eq!(check(&not_signer), bad);
+        // Another program in the driver's place.
+        assert_eq!(
+            code(validate_eps_execute(&data, &metas, &pk(200), OWN, &expectation())),
+            bad
+        );
+        // Program index and account index beyond the accounts.
+        let mut bad_program = data.clone();
+        bad_program[marker] = 200;
+        assert_eq!(check(&bad_program), malformed);
+        let mut bad_account = data.clone();
+        bad_account[marker + 2] = 200;
+        assert_eq!(check(&bad_account), malformed);
+        // Fewer accounts than the list refers to.
+        assert_eq!(eps_check(&data, &metas[..metas.len() - 1]), malformed);
+        // A length that is not in its shortest form.
+        let mut padded = data[..marker + 1].to_vec();
+        padded.extend_from_slice(&[0x82, 0x00]);
+        padded.extend_from_slice(&data[marker + 2..]);
+        assert_eq!(check(&padded), malformed);
     }
 
     #[test]
-    fn eps_locates_execution_message() {
-        let message = v1_message(&[pk(103)], &[embedded_self(), embedded_vote(pk(102))]);
-        // The location does not depend on which signatures are present.
-        for sigs in [&[true][..], &[false], &[true, false, true]] {
-            let data = submit_data(&message, sigs, &[]);
-            assert_eq!(eps_execution_message(&data).unwrap(), &message[..]);
+    fn short_u16_lengths() {
+        for n in [0usize, 1, 127, 128, 300, 16383, 16384, 65535] {
+            let mut bytes = short_u16(n);
+            bytes.push(0xEE);
+            assert_eq!(take_short_u16(&bytes), Some((n, &[0xEE][..])));
         }
-        // Extra addresses in the authorization message do not move what is
-        // found: the execution message is located by walking the framing.
-        let junk = v1_message(&[pk(103)], &[embedded_self(), embedded_vote(pk(66))]);
-        let mut keys = vec![];
-        for chunk in junk.chunks(32) {
-            let mut k = [0u8; 32];
-            k[..chunk.len()].copy_from_slice(chunk);
-            keys.push(k);
+        // Empty, unterminated, padded with a zero byte, above u16.
+        for bytes in [&[][..], &[0x80], &[0x80, 0x80], &[0x80, 0x80, 0x80], &[0x80, 0x00],
+            &[0xff, 0x80, 0x00], &[0xff, 0xff, 0x04]]
+        {
+            assert_eq!(take_short_u16(bytes), None);
         }
-        let data = submit_data(&message, &[true], &keys);
-        assert_eq!(eps_execution_message(&data).unwrap(), &message[..]);
-    }
-
-    #[test]
-    fn eps_rejects_bad_framing() {
-        let message = v1_message(&[pk(103)], &[embedded_self(), embedded_vote(pk(102))]);
-        let data = submit_data(&message, &[true], &[]);
-        let bad = err_code(ClearSigningError::MalformedDriverInstruction);
-        let check = |d: &[u8]| code(eps_execution_message(d).map(|_| ()));
-
-        assert_eq!(check(&[]), bad);
-        // Not a Submit.
-        let mut other = data.clone();
-        other[0] = 1;
-        assert_eq!(check(&other), bad);
-        // Invalid signature option tag.
-        let mut tag = data.clone();
-        tag[2] = 2;
-        assert_eq!(check(&tag), bad);
-        // Truncated, and trailing bytes after the Execute data.
-        assert_eq!(check(&data[..data.len() - 1]), bad);
-        let mut trailing = data.clone();
-        trailing.push(0);
-        assert_eq!(check(&trailing), bad);
-        // Authorization message offsets: prefix at 67, instruction count at 107,
-        // executor key at 109 + 32, Execute discriminator right before the message.
-        let auth = 2 + 65;
-        let mut two = data.clone();
-        two[auth + 40] = 2;
-        assert_eq!(check(&two), bad);
-        let mut masked = data.clone();
-        masked[auth + 4] = 1;
-        assert_eq!(check(&masked), bad);
-        let mut executor = data.clone();
-        executor[auth + 42 + 32] ^= 1;
-        assert_eq!(check(&executor), bad);
-        let mut not_execute = data.clone();
-        let d = data.len() - message.len() - 1;
-        not_execute[d] = 1;
-        assert_eq!(check(&not_execute), bad);
     }
 
     /// Vector `Passthrough` with the given signers (address, signs-as byte):
@@ -1720,42 +1733,6 @@ mod tests {
         assert_eq!(
             code(require_programmatic_member(&metas, &pk(66))),
             err_code(ClearSigningError::MalformedDriverInstruction)
-        );
-    }
-
-    #[test]
-    fn v1_edge_cases() {
-        let signers = [pk(103)];
-        let exp = expectation();
-        let malformed = err_code(ClearSigningError::MalformedEmbeddedInstructions);
-        // No instructions at all: nothing to find.
-        assert_eq!(
-            code(v1(&signers, &[])),
-            err_code(ClearSigningError::EmbeddedSelfInstructionMissing)
-        );
-        // Legacy / v0 prefixes are not v1 messages.
-        let message = v1_message(&signers, &[embedded_self(), embedded_vote(pk(102))]);
-        for prefix in [0x80u8, 0x01] {
-            let mut other = message.clone();
-            other[0] = prefix;
-            assert_eq!(code(validate_embedded_v1_message(&other, OWN, &exp)), malformed);
-        }
-        // Program index beyond the key table (first header byte).
-        let mut bad_program = message.clone();
-        let header = 42 + 32 * usize::from(message[41]);
-        bad_program[header] = 200;
-        assert_eq!(code(validate_embedded_v1_message(&bad_program, OWN, &exp)), malformed);
-        // The same data under another program is not this invocation.
-        let impostor = (pk(200), vec![], OWN.to_vec());
-        assert_eq!(
-            code(v1(&signers, &[impostor, embedded_vote(pk(102))])),
-            err_code(ClearSigningError::ForbiddenInstruction)
-        );
-        // Our data followed by an extra byte is a different invocation.
-        let padded = (pk(100), vec![], [OWN, &[0]].concat());
-        assert_eq!(
-            code(v1(&signers, &[padded, embedded_vote(pk(102))])),
-            err_code(ClearSigningError::EmbeddedSelfInstructionMissing)
         );
     }
 

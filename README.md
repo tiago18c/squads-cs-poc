@@ -270,39 +270,47 @@ instruction must itself be top-level. Neither driver is production-ready: both a
 devnet only, and the first is described by its authors as not fully audited.
 
 **[ed25519 programmatic signer](https://github.com/solana-program/ed25519-programmatic-signer)**
-(`EdSigVfK1DkeMrjFNDMjwfQaJPhPTtX7jW8uPv3oKEgN`).
-The offline key ed25519-signs an *authorization message*: a Solana v1 message (SIMD-0385) with one
-instruction, the Message Executor's `Execute`, whose data carries an *execution message* (another
-v1 message) holding the inner instructions. `Submit` verifies the signature in-program and CPIs
-`Execute` with the PDA `["programmatic-signer", authority]` as signer; the executor advances a
-nonce and CPIs each inner instruction.
+(`Ed255nx6SsXdu34c2k3tJV8qcitpg2CHbW1bmPNLpsDm`, one program; it replaced the earlier signer,
+message executor and nonce programs).
+The offline key ed25519-signs an *execution message*: a Solana v1 message (SIMD-0385) whose
+lifetime is the current value of a nonce account, whose first instruction is the program's
+`ConsumeNonce` marker and whose other instructions are the inner instructions. The message itself
+is not sent. `Execute` carries its header, nonce and instructions, takes its account keys as the
+instruction's accounts, rebuilds the message and verifies the signature in-program. It then
+advances the nonce and CPIs each instruction after the marker, with the PDA
+`["programmatic-signer", authority]` as signer.
 
 ```
 relayed tx (fee payer: relayer)
-└─ Ed25519 Signer :: Submit(signatures, authorization message)       ← top level
-   └─ Message Executor :: Execute(execution message)                 ← CPI, PDA signs
-      ├─ squads_clear_signing::assert_*(...)*                        ← CPI, optional
-      ├─ squads_clear_signing::verify_proposal_cpi(content)
-      └─ squads_multisig_program::proposal_approve(member = PDA)
+└─ Ed25519 Programmatic Signer :: Execute(signatures, header, nonce, instructions)   ← top level
+   ├─ (ConsumeNonce)                                                 ← marker, not invoked
+   ├─ squads_clear_signing::assert_*(...)*                           ← CPI, optional
+   ├─ squads_clear_signing::verify_proposal_cpi(content)             ← CPI, PDA signs
+   └─ squads_multisig_program::proposal_approve(member = PDA)        ← CPI, PDA signs
 ```
 
-This driver is recognised by the top-level instruction's program id. The `Submit` data is walked
+This driver is recognised by the top-level instruction's program id. The `Execute` data is walked
 from byte 0 and must be consumed exactly:
 
-- the `Submit` discriminator (`0x00`), then the signature vector: a count, then per entry `0x00`
-  or `0x01` followed by a 64-byte signature;
-- the authorization message: a v1 message (`0x81` prefix, zero config mask) with exactly one
-  instruction, whose program is the Message Executor
-  (`ExecxgyHYsAXB4c5dZodV1zJZ9hqfsDCYkRDRATrpkFR`) and whose data runs to the end of the `Submit`
-  data;
-- that instruction's data: the `Execute` discriminator (`0x00`), then the execution message.
+- the `Execute` discriminator (`0x03`), then the signatures: a count, then per entry an account
+  index and a 64-byte signature;
+- the relay signers: a count, then one account index each;
+- the message header (3 bytes) and the expected nonce (32 bytes);
+- the instructions: a count, then per instruction a program index, the account indexes and the
+  data, each of the last two behind a compact-u16 length in its shortest form.
 
-The execution message is the embedded list. It is a v1 message with a zero config mask. Program
-ids and accounts are indexes into its own address table, and an account is a signer iff its index
-is below `num_required_signatures`, so the member PDA must be in the message's signer region.
+The instructions after the first are the embedded list. The first must be the program's own
+`ConsumeNonce` (`MalformedDriverInstruction`, 6051): the program requires it there and does not
+invoke it. Program ids and accounts are indexes into the `Execute` instruction's accounts. An
+account counts as a signer iff its index is below `num_required_signatures`, so the member PDA
+must be in the message's signer region. The program itself signs a CPI only for a relay signer or
+for the PDA of an authority that signed the message; the member is such a PDA, since it signs
+this CPI without signing the transaction.
 
-The rest of the transaction is not restricted in this mode: the member PDA signs only inside a
-`Submit`'s execution, and every `Submit` needs its own signed authorization message.
+The rest of the transaction is not restricted in this mode: the member PDA signs only inside an
+`Execute`, and every `Execute` needs the authority's signature over its own message. The
+program's nonce instructions, which it lets an execution message invoke, are not allowed in the
+list (`ForbiddenInstruction`, 6022).
 
 **[Vector](https://github.com/tiago18c/vector/tree/airlock/adapter)**
 (`DbtwJUKgyCDmYds6k1137Pq28hX9g12LtfCWLkDHAzib`, one program for every signature scheme; branch
@@ -365,14 +373,14 @@ only the `Advance` after them gives them meaning.
    instruction.
 5. **Driver** — the top-level instruction this CPI descends from belongs to the ed25519 signer
    program or to the Vector program (`UnsupportedSignerDriver`, 6050), and has that driver's
-   layout: a `Submit` that walks exactly to an `Execute` of the Message Executor, or a
+   layout: an `Execute` whose first instruction is the `ConsumeNonce` marker, or a
    `Passthrough` with a well-formed signer list (`MalformedDriverInstruction`, 6051).
 6. **Vector siblings** — in the Vector mode, every other top-level instruction of the same
    program is an `Advance` (`ForbiddenDriverInstruction`, 6055).
-7. **List framing** — the embedded list must parse: bounds, the `0x81` prefix, zero config mask,
+7. **List framing** — the embedded list must parse: bounds, lengths in their shortest form,
    resolvable account indexes (`MalformedEmbeddedInstructions`, 6052). It must end exactly: an
-   execution message at its last byte, a `Passthrough` list at the end of both the data and the
-   account list (`EmbeddedTrailingBytes`, 6053).
+   `Execute` list at the last byte of the data, a `Passthrough` list at the end of both the data
+   and the account list (`EmbeddedTrailingBytes`, 6053).
 8. **Contains this invocation** — one instruction in the list must target this program with data
    equal, byte for byte, to this invocation's discriminator and `args`
    (`EmbeddedSelfInstructionMissing`, 6054).
@@ -404,11 +412,11 @@ list next to `verify_proposal_cpi`.
 
 #### Compiled-in assumptions
 
-- The program ids of the ed25519 signer, the Message Executor and Vector, and the wire layouts of
-  both drivers, are compiled into this program. A change to any of them needs an upgrade of this
+- The program ids of the ed25519 signer and Vector, and the wire layouts of both drivers, are
+  compiled into this program. A change to any of them needs an upgrade of this
   program.
-- The checks rely on the deployed drivers behaving as their sources do today: `Submit` invokes
-  exactly one executor instruction, the executor runs exactly the execution message, and Vector's
+- The checks rely on the deployed drivers behaving as their sources do today: `Execute` invokes
+  exactly the instructions after the marker, signing only as described above, and Vector's
   `Passthrough` cannot be reached by CPI. An upgrade of a driver that changes this, or its layout,
   would silently invalidate the checks. To pin the driver's deployment as well, put an
   `assert_program_deploy_slot` (cheap) or `assert_program_revision` (hashes the build) for the
@@ -438,7 +446,7 @@ the chain (tx aborts) or show the truth (signer catches it).
   `[compute budget*, verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal, proposal_approve]`** with this
   program's known program ID, and render the args to the user. Everything else is enforced on-chain.
 - With a [programmatic signer](#programmatic-signers-verify_proposal_cpi) the device signs the
-  driver's payload (the authorization message, or the transaction digest), not a transaction with
+  driver's payload (the execution message, or the transaction digest), not a transaction with
   a top-level vote. Its policy is the same, applied to the embedded list it decodes from what it
   signs: **sign only if that list is
   `[verify_buffer_hash?, (assert_account_hash | assert_program_revision | assert_program_deploy_slot)*, verify_proposal_cpi, proposal_approve]`**
@@ -599,14 +607,14 @@ Both run against a local fork only (they refuse any non-local RPC), with the cle
 program deployed from `target/deploy/`. Each expected failure is checked on-chain by its error
 code and by the absence of a vote; the driver's nonce must be unchanged.
 
-**ed25519 programmatic signer** — `scripts/e2e-eps.cjs`, on a fork of devnet (which has the
-signer, executor and nonce programs):
+**ed25519 programmatic signer** — `scripts/e2e-eps.cjs`, on a fork of devnet, where the signer
+program is deployed. This program is an SBPF v3 build, so the fork needs those features on
+(`--features-all`), and the deploy a 4.4+ `solana` CLI over RPC:
 
 ```bash
-surfpool start --network devnet --no-tui --no-deploy --no-studio -y    # terminal 1
+surfpool start --network devnet --features-all --no-tui --no-deploy --no-studio -y   # terminal 1
 solana airdrop 100 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program extend 7xs3LhQjKoCGfXm2qst7LUhismrG1bGxz5Jw6AHij7eu 80000 -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
-solana program deploy target/deploy/squads_clear_signing.so \
+solana program deploy target/deploy/squads_clear_signing.so --use-rpc \
   --program-id target/deploy/squads_clear_signing-keypair.json -u http://127.0.0.1:8899 -k keys/e2e-wallet.json
 node scripts/e2e-eps.cjs
 ```
@@ -618,10 +626,11 @@ node scripts/e2e-eps.cjs
 | Extra instruction of another program (Memo) in the execution message | `ForbiddenInstruction` (6022) |
 | `verify_proposal` used in place of `verify_proposal_cpi` | `ForbiddenInstruction` (6022) |
 | `verify_proposal_cpi` as a top-level instruction | `NotInvokedViaCpi` (6048) |
-| `[assert_account_hash, assert_program_deploy_slot(signer program), verify_proposal_cpi, proposal_approve]` | vote lands, about 145k CU |
+| `[assert_account_hash, assert_program_deploy_slot(signer program), verify_proposal_cpi, proposal_approve]` | vote lands, about 82k CU, 1,052 bytes |
 
-The relayed transaction is 1,948 bytes, so it needs a v1 (4 KB) transaction: the authorization
-message repeats every account key inline, which a lookup table cannot shrink.
+The script relays a v1 transaction, but the size does not require one: `Execute` takes the
+message's keys as accounts in place of repeating them in its data, and the same relay is 1,040
+bytes as a legacy transaction.
 
 **Vector** — `scripts/e2e-vector.cjs`, also on a fork of devnet, where Vector and its Ed25519
 verifier are deployed. Both are SBPF v3 programs with static syscalls, so the fork needs those

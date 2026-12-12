@@ -125,10 +125,10 @@ the driver never executes.
 
 | | ed25519 programmatic signer | Vector |
 |---|---|---|
-| Offline key signs | an authorization message (a v1 message whose one instruction carries the execution message) | a message that hashes the transaction's instruction list and the account's nonce |
-| On-chain | top-level `Submit` verifies the signature and CPIs the executor, which CPIs each inner instruction; a relayer pays and submits | top-level `[Verify, Advance, Passthrough]`: the account's verifier program checks the signature in `Verify`, `Advance` checks it was over this transaction, `Passthrough` CPIs each sub-instruction |
-| Recognised by | the signer's program id; `Submit` must walk exactly to an `Execute` of the message executor | Vector's program id; a `Passthrough` whose signers include the member |
-| Embedded list | the execution message | `Passthrough`'s data and accounts |
+| Offline key signs | an execution message (a v1 message: the program's `ConsumeNonce` marker, then the inner instructions) | a message that hashes the transaction's instruction list and the account's nonce |
+| On-chain | top-level `Execute` rebuilds the message from its data and accounts, verifies the signature, advances the nonce and CPIs each inner instruction; a relayer pays and submits | top-level `[Verify, Advance, Passthrough]`: the account's verifier program checks the signature in `Verify`, `Advance` checks it was over this transaction, `Passthrough` CPIs each sub-instruction |
+| Recognised by | the signer's program id; an `Execute` whose first instruction is the `ConsumeNonce` marker | Vector's program id; a `Passthrough` whose signers include the member |
+| Embedded list | `Execute`'s instructions after the marker, over its accounts | `Passthrough`'s data and accounts |
 | Member | PDA `["programmatic-signer", authority]` | a vector account, or its system PDA |
 | Maturity | devnet only, not fully audited | devnet only |
 
@@ -145,7 +145,7 @@ the driver never executes.
 - **The driver's concern:** replay protection (a nonce in both drivers) and expiry (the ed25519
   signer has none; Vector's `Advance` takes an optional last slot). The checks hold at vote time
   only.
-- **Compiled in:** the program ids of the ed25519 signer, the message executor and Vector, and
+- **Compiled in:** the program ids of the ed25519 signer and Vector, and
   both wire layouts. A change to any of them needs an upgrade of this program, and
   an upgrade of a driver that changes its behaviour would invalidate the checks. With Vector that
   includes the verifier program the member's account names. No other driver is accepted, and a
